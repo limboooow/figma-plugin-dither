@@ -1,5 +1,7 @@
 import type { DitherConfig } from '../shared/types';
 
+declare const __RELEASE__: boolean | undefined;
+
 const PREFIX = '[DitherVector:ui]';
 
 type LogFn = (message: string, details?: unknown) => void;
@@ -18,6 +20,7 @@ export function formatError(error: unknown): string {
 }
 
 export function logInfo(message: string, details?: unknown): void {
+  if (typeof __RELEASE__ !== 'undefined' && __RELEASE__) return;
   if (details === undefined) {
     console.info(`${PREFIX} ${message}`);
   } else {

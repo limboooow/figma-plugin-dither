@@ -2,6 +2,8 @@
  * 主线程结构化日志：统一前缀，输出到 Figma Desktop 的 Open Console。
  * 仅在关键节点打印，保持克制，避免在 selectionchange 等高频回调中刷屏。
  */
+declare const __RELEASE__: boolean | undefined;
+
 const LOG_PREFIX = '[DitherVector:main]';
 
 export type LogData = Record<string, unknown>;
@@ -53,8 +55,9 @@ export function toErrorInfo(error: unknown): ErrorLogInfo {
   };
 }
 
-/** 普通信息：`[DitherVector:main] <tag>` + 可选的结构化数据对象 */
+/** 普通信息：`[DitherVector:main] <tag>` + 可选的结构化数据对象（release 模式自动剥离） */
 export function logInfo(tag: string, data?: unknown): void {
+  if (typeof __RELEASE__ !== 'undefined' && __RELEASE__) return;
   if (data === undefined) {
     console.log(`${LOG_PREFIX} ${tag}`);
   } else {

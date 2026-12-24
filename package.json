@@ -9,6 +9,10 @@
     "build:ui": "vite build --config vite.config.ui.ts",
     "build:plugin": "vite build --config vite.config.plugin.ts",
     "build": "pnpm run build:plugin && pnpm run build:ui",
+    "build:release:ui": "vite build --config vite.config.ui.ts --mode release",
+    "build:release:plugin": "vite build --config vite.config.plugin.ts --mode release",
+    "build:release": "pnpm run build:release:plugin && pnpm run build:release:ui",
+    "pack:zip": "pnpm run build:release && rm -f dither-vector-release.zip && zip -r dither-vector-release.zip manifest.json dist/code.js dist/index.html assets/icon.svg",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
