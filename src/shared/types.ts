@@ -4,6 +4,8 @@ export type DitherAlgorithm = 'bayer8' | 'bayer4' | 'blueNoise' | 'random' | 'at
 
 export type OutputFormat = 'vector' | 'raster';
 
+export type Locale = 'en' | 'zh';
+
 /** 通道范围与 Figma API 一致：r/g/b ∈ [0,1]，a ∈ [0,1] */
 export interface RGBA {
   r: number;

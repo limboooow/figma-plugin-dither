@@ -7,8 +7,16 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
 import { cellCount, computeSpacingRange, type SpacingRange } from '../core/dither';
+import { generateHarmoniousGradientStops } from '../core/palette';
 import { nearbyPair } from '../shared/color';
-import { DEFAULT_CONFIG, MAX_SPACING, MIN_SPACING, VECTOR_CELL_LIMIT } from '../shared/constants';
+import {
+  DEFAULT_CONFIG,
+  MAX_SPACING,
+  MIN_SPACING,
+  VECTOR_CELL_LIMIT,
+  normalizeSpacing,
+} from '../shared/constants';
+import { DEFAULT_LOCALE, getMessages, resolveLocale } from '../shared/i18n';
 import type {
   PluginToUIMessage,
   RasterPayloadItem,
@@ -18,14 +26,18 @@ import type {
   DitherAlgorithm,
   DitherConfig,
   DitherMode,
+  Locale,
   OutputFormat,
   SourceNodeInfo,
 } from '../shared/types';
 import { ColorPairControl } from './components/ColorPairControl';
 import { PreviewCanvas } from './components/PreviewCanvas';
 import { SpacingControl } from './components/SpacingControl';
+import { getUiCopy } from './copy';
 import {
+  applyDemoGradientStops,
   buildDemoSelection,
+  localizeDemoSelection,
   parseDemoOptions,
   type DemoOptions,
 } from './demo';
@@ -39,6 +51,7 @@ import {
   InfoIcon,
   LayersIcon,
   RefreshIcon,
+  ShuffleIcon,
   SwatchIcon,
 } from './icons';
 import { isDarkElement, renderRasterPng } from './rasterizer';
@@ -47,6 +60,12 @@ import { logError, logInfo, logWarn, summarizeConfig } from './logger';
 interface EditorState {
   mode: DitherMode;
   config: DitherConfig;
+}
+
+interface BootState {
+  selection: SelectionSummary;
+  editor: EditorState;
+  lock: boolean;
 }
 
 interface FeedbackState {
@@ -67,18 +86,15 @@ const EMPTY_SELECTION: SelectionSummary = {
   totalSelected: 0,
 };
 
-const ALGORITHM_OPTIONS: ReadonlyArray<{ value: DitherAlgorithm; label: string }> = [
-  { value: 'bayer8', label: 'Bayer 8×8（经典网点）' },
-  { value: 'bayer4', label: 'Bayer 4×4（粗像素）' },
-  { value: 'blueNoise', label: '蓝噪点（自然颗粒）' },
-  { value: 'random', label: '随机噪点' },
-  { value: 'atkinson', label: 'Atkinson（复古高反差）' },
+const ALGORITHM_VALUES: readonly DitherAlgorithm[] = [
+  'bayer8',
+  'bayer4',
+  'blueNoise',
+  'random',
+  'atkinson',
 ];
 
-const OUTPUT_OPTIONS: ReadonlyArray<{ value: OutputFormat; label: string }> = [
-  { value: 'vector', label: '矢量' },
-  { value: 'raster', label: '像素图' },
-];
+const OUTPUT_VALUES: readonly OutputFormat[] = ['vector', 'raster'];
 
 function resolveEditor(
   prev: EditorState,
@@ -94,7 +110,8 @@ function resolveEditor(
   let lock = manualLocked;
 
   if (restored) {
-    nextConfig = { ...DEFAULT_CONFIG, ...restored.config };
+    const merged = { ...DEFAULT_CONFIG, ...restored.config };
+    nextConfig = { ...merged, size: normalizeSpacing(merged.size) };
     nextMode = nextConfig.mode === 'solid' ? 'solid' : 'gradient';
     lock = false;
   } else {
@@ -107,7 +124,7 @@ function resolveEditor(
     }
   }
 
-  nextConfig = { ...nextConfig, mode: nextMode };
+  nextConfig = { ...nextConfig, mode: nextMode, size: normalizeSpacing(nextConfig.size) };
 
   if (nextMode === 'solid' && !restored) {
     const firstSolid = solidItems[0];
@@ -153,16 +170,30 @@ function computeBatchSpacingRange(items: SourceNodeInfo[], step: number): Spacin
   };
 }
 
-function buildBoot(options: DemoOptions): { selection: SelectionSummary; editor: EditorState } {
+function buildBoot(options: DemoOptions): BootState {
   const initialMode: DitherMode = options.demo && options.mode ? options.mode : 'gradient';
   const baseEditor: EditorState = {
     mode: initialMode,
-    config: { ...DEFAULT_CONFIG, mode: initialMode },
+    config: {
+      ...DEFAULT_CONFIG,
+      mode: initialMode,
+      size: normalizeSpacing(DEFAULT_CONFIG.size),
+    },
   };
-  if (!options.demo) return { selection: EMPTY_SELECTION, editor: baseEditor };
+  if (!options.demo) {
+    return { selection: EMPTY_SELECTION, editor: baseEditor, lock: false };
+  }
   const payload = buildDemoSelection(options);
+  if (options.state === 'no-gradient') {
+    // 模拟“选中纯色图层但停留在渐变模式”：锁定模式，展示一键填充随机渐变的空态引导
+    const editor: EditorState = {
+      mode: 'gradient',
+      config: { ...baseEditor.config, mode: 'gradient' },
+    };
+    return { selection: payload, editor, lock: true };
+  }
   const resolved = resolveEditor(baseEditor, payload, false);
-  return { selection: payload, editor: resolved.editor };
+  return { selection: payload, editor: resolved.editor, lock: resolved.manualLocked };
 }
 
 export default function App() {
@@ -177,6 +208,10 @@ export default function App() {
   const [editor, setEditor] = useState<EditorState>(boot.editor);
   const { mode, config } = editor;
 
+  const [locale, setLocale] = useState<Locale>(options.locale || DEFAULT_LOCALE);
+  const messages = useMemo(() => getMessages(locale), [locale]);
+  const copy = useMemo(() => getUiCopy(locale), [locale]);
+
   const [previewIndex, setPreviewIndex] = useState(0);
   const [feedback, setFeedback] = useState<FeedbackState | null>(null);
   const [generating, setGeneratingState] = useState(false);
@@ -188,10 +223,14 @@ export default function App() {
   editorRef.current = editor;
   const selectionRef = useRef<SelectionSummary>(selection);
   selectionRef.current = selection;
-  const manualModeLock = useRef(false);
+  const localeRef = useRef<Locale>(locale);
+  localeRef.current = locale;
+  const manualModeLock = useRef(boot.lock);
   const generatingRef = useRef(false);
   const aliveRef = useRef(true);
   const timersRef = useRef<number[]>([]);
+  const feedbackTimerRef = useRef<number | null>(null);
+  const lastPaletteSig = useRef<string | null>(null);
   const tabRefs = useRef<Record<DitherMode, HTMLButtonElement | null>>({
     gradient: null,
     solid: null,
@@ -214,6 +253,33 @@ export default function App() {
       }),
     [],
   );
+
+  // 同步 <html lang>，便于屏幕阅读器与字体回退按当前语言工作
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = getUiCopy(locale).htmlLang;
+    }
+  }, [locale]);
+
+  // 成功 / 信息提示 3 秒后自动消失；错误提示保持可见，直到用户点击或发起下一次操作。
+  // 新消息到来或组件卸载时由 effect cleanup 清理旧定时器，避免误清后续消息。
+  useEffect(() => {
+    if (feedbackTimerRef.current !== null) {
+      window.clearTimeout(feedbackTimerRef.current);
+      feedbackTimerRef.current = null;
+    }
+    if (!feedback || (feedback.tone !== 'success' && feedback.tone !== 'info')) return;
+    feedbackTimerRef.current = window.setTimeout(() => {
+      feedbackTimerRef.current = null;
+      setFeedback(null);
+    }, 3000);
+    return () => {
+      if (feedbackTimerRef.current !== null) {
+        window.clearTimeout(feedbackTimerRef.current);
+        feedbackTimerRef.current = null;
+      }
+    };
+  }, [feedback]);
 
   // 跟随 Figma 注入的主题变量（本地预览则回退到 prefers-color-scheme）
   useEffect(() => {
@@ -308,11 +374,10 @@ export default function App() {
           generatingRef.current = false;
           setGeneratingState(false);
           setProgress(null);
+          const currentMessages = getMessages(localeRef.current);
           const fallback = hasCreated
-            ? `已生成 ${msg.createdCount} 个图层${
-                msg.skippedCount > 0 ? `，跳过 ${msg.skippedCount} 个` : ''
-              }`
-            : '未生成任何图层';
+            ? currentMessages.plugin.generated(msg.createdCount, msg.skippedCount)
+            : getUiCopy(localeRef.current).noLayersGenerated;
           setFeedback({
             tone: hasCreated ? 'success' : 'info',
             message: msg.message?.trim() || fallback,
@@ -336,9 +401,23 @@ export default function App() {
           setProgress(null);
           setFeedback({
             tone: 'error',
-            message: msg.message?.trim() || '生成失败，请重试。',
+            message: msg.message?.trim() || getUiCopy(localeRef.current).generationFailed,
           });
           break;
+        case 'locale-init':
+          setLocale(resolveLocale(msg.locale, DEFAULT_LOCALE));
+          break;
+        case 'random-gradient-applied': {
+          const currentMessages = getMessages(localeRef.current);
+          setFeedback({
+            tone: msg.updatedCount > 0 ? 'success' : 'info',
+            message:
+              msg.message?.trim() ||
+              currentMessages.plugin.randomGradientApplied(msg.updatedCount),
+          });
+          setSeedDraft(null);
+          break;
+        }
         default:
           break;
       }
@@ -354,7 +433,11 @@ export default function App() {
   }, [demo, applySelection]);
 
   const updateConfig = useCallback((patch: Partial<DitherConfig>) => {
-    setEditor(prev => ({ ...prev, config: { ...prev.config, ...patch } }));
+    setEditor(prev => {
+      const nextConfig = { ...prev.config, ...patch };
+      nextConfig.size = normalizeSpacing(nextConfig.size);
+      return { ...prev, config: nextConfig };
+    });
     setFeedback(null);
   }, []);
 
@@ -364,7 +447,11 @@ export default function App() {
       manualModeLock.current = true;
       setEditor(prev => {
         if (prev.mode === nextMode) return prev;
-        let nextConfig: DitherConfig = { ...prev.config, mode: nextMode };
+        let nextConfig: DitherConfig = {
+          ...prev.config,
+          mode: nextMode,
+          size: normalizeSpacing(prev.config.size),
+        };
         if (nextMode === 'solid') {
           const firstSolid = selection.items.find(item => !!item.solid);
           if (firstSolid?.solid && nextConfig.pairSourceId !== firstSolid.id) {
@@ -403,7 +490,7 @@ export default function App() {
   }, [compatibleItems.length, mode, selection.items]);
 
   const spacingRange = useMemo(
-    () => computeBatchSpacingRange(compatibleItems, config.size),
+    () => computeBatchSpacingRange(compatibleItems, normalizeSpacing(config.size)),
     [compatibleItems, config.size],
   );
 
@@ -420,7 +507,7 @@ export default function App() {
     });
   };
 
-  const handleSizeChange = (size: number) => updateConfig({ size });
+  const handleSizeChange = (size: number) => updateConfig({ size: normalizeSpacing(size) });
 
   const handleResetPair = () => {
     const firstSolid = selection.items.find(item => !!item.solid);
@@ -449,18 +536,81 @@ export default function App() {
     updateConfig({ seed: Math.floor(Math.random() * 999998) + 1 });
   };
 
+  const postToPlugin = (message: unknown) => {
+    parent.postMessage({ pluginMessage: message }, '*');
+  };
+
+  const handleToggleLocale = () => {
+    const currentLocale = localeRef.current;
+    const next: Locale = currentLocale === 'en' ? 'zh' : 'en';
+    localeRef.current = next;
+    setLocale(next);
+    setFeedback(null);
+    if (demo) {
+      setSelection(prev => localizeDemoSelection(prev, next));
+      return;
+    }
+    try {
+      postToPlugin({ type: 'set-locale', locale: next });
+    } catch (err) {
+      logError('发送 set-locale 失败', err);
+    }
+  };
+
+  const handleRandomGradient = () => {
+    if (generatingRef.current) return;
+    const generated = generateHarmoniousGradientStops({
+      avoidSignature: lastPaletteSig.current ?? undefined,
+    });
+    lastPaletteSig.current = generated.signature;
+
+    const currentLocale = localeRef.current;
+    const currentMessages = getMessages(currentLocale);
+
+    if (demo) {
+      const current = selectionRef.current;
+      if (current.items.length === 0) {
+        setFeedback({
+          tone: 'info',
+          message: currentMessages.plugin.randomGradientNoTarget,
+        });
+        return;
+      }
+      const applied = applyDemoGradientStops(current, generated.stops);
+      selectionRef.current = applied.selection;
+      setSelection(applied.selection);
+      setPreviewIndex(0);
+      setSeedDraft(null);
+      setFeedback({
+        tone: 'success',
+        message: currentMessages.plugin.randomGradientApplied(applied.updatedCount),
+      });
+      return;
+    }
+
+    try {
+      postToPlugin({
+        type: 'apply-random-gradient',
+        stops: generated.stops,
+        locale: currentLocale,
+      });
+    } catch (err) {
+      logError('发送 apply-random-gradient 失败', err);
+      setFeedback({
+        tone: 'error',
+        message: getUiCopy(currentLocale).randomGradientFailed,
+      });
+    }
+  };
+
   const handleRefresh = () => {
     if (generatingRef.current) return;
     setFeedback(null);
     if (demo) {
-      applySelection(buildDemoSelection(options));
+      applySelection(buildDemoSelection({ ...options, locale: localeRef.current }));
       return;
     }
     parent.postMessage({ pluginMessage: { type: 'refresh-selection' } }, '*');
-  };
-
-  const postToPlugin = (message: unknown) => {
-    parent.postMessage({ pluginMessage: message }, '*');
   };
 
   const runDemoGenerate = async (items: SourceNodeInfo[], cfg: DitherConfig) => {
@@ -468,14 +618,14 @@ export default function App() {
     setFeedback(null);
     setProgress({ current: 0, total: items.length, name: items[0]?.name ?? '', phase: 'render' });
     try {
-      let rasterInfo = '';
+      let rasterSizeLabel = '';
       if (cfg.outputFormat === 'raster') {
         for (let i = 0; i < items.length; i++) {
           setProgress({ current: i, total: items.length, name: items[i].name, phase: 'render' });
           await wait(160);
           if (!aliveRef.current) return;
           const raster = await renderRasterPng(items[i], cfg);
-          rasterInfo = `（${raster.pixelWidth} × ${raster.pixelHeight} px）`;
+          rasterSizeLabel = `${raster.pixelWidth} × ${raster.pixelHeight} px`;
           setProgress({ current: i + 1, total: items.length, name: items[i].name, phase: 'render' });
           await wait(140);
         }
@@ -486,12 +636,13 @@ export default function App() {
         }
       }
       if (!aliveRef.current) return;
+      const currentCopy = getUiCopy(localeRef.current);
       setFeedback({
         tone: 'success',
         message:
           cfg.outputFormat === 'vector'
-            ? `已生成 ${items.length} 个矢量图层（演示模式，未写入画布）`
-            : `已生成 ${items.length} 个像素图图层${rasterInfo}（演示模式，未写入画布）`,
+            ? currentCopy.demoVectorGenerated(items.length)
+            : currentCopy.demoRasterGenerated(items.length, rasterSizeLabel),
       });
       setBusy(false);
     } catch (err) {
@@ -499,7 +650,7 @@ export default function App() {
         setBusy(false);
         setFeedback({
           tone: 'error',
-          message: err instanceof Error ? err.message : '生成失败，请重试。',
+          message: err instanceof Error ? err.message : getUiCopy(localeRef.current).generationFailed,
         });
       }
     }
@@ -519,7 +670,12 @@ export default function App() {
         setProgress({ current: i + 1, total: items.length, name: items[i].name, phase: 'render' });
       }
       if (!aliveRef.current) return;
-      setProgress({ current: items.length, total: items.length, name: '写入画布', phase: 'plugin' });
+      setProgress({
+        current: items.length,
+        total: items.length,
+        name: getUiCopy(localeRef.current).writingToCanvas,
+        phase: 'plugin',
+      });
       logInfo('发送 generate-raster', {
         items: rasters.length,
         itemIds: rasters.map(raster => raster.sourceId),
@@ -531,7 +687,12 @@ export default function App() {
         })),
         config: summarizeConfig(cfg),
       });
-      postToPlugin({ type: 'generate-raster', config: cfg, rasters });
+      postToPlugin({
+        type: 'generate-raster',
+        config: cfg,
+        rasters,
+        locale: localeRef.current,
+      });
     } catch (err) {
       logError('生成像素图失败', err, {
         items: items.length,
@@ -542,7 +703,7 @@ export default function App() {
       if (aliveRef.current) {
         setFeedback({
           tone: 'error',
-          message: err instanceof Error ? err.message : '像素图渲染失败，请重试。',
+          message: err instanceof Error ? err.message : getUiCopy(localeRef.current).rasterRenderFailed,
         });
       }
     }
@@ -550,7 +711,7 @@ export default function App() {
 
   const handleGenerate = () => {
     if (generatingRef.current || !canGenerate || compatibleItems.length === 0) return;
-    const cfg = config;
+    const cfg: DitherConfig = { ...config, size: normalizeSpacing(config.size) };
     const items = compatibleItems;
     setFeedback(null);
     setSeedDraft(null);
@@ -562,18 +723,22 @@ export default function App() {
 
     if (cfg.outputFormat === 'vector') {
       setBusy(true);
-      setProgress({ current: 0, total: items.length, name: '准备中', phase: 'plugin' });
+      setProgress({ current: 0, total: items.length, name: '', phase: 'plugin' });
       logInfo('发送 generate-vector', {
         items: items.length,
         itemIds: items.map(item => item.id),
         config: summarizeConfig(cfg),
       });
       try {
-        postToPlugin({ type: 'generate-vector', config: cfg });
+        postToPlugin({
+          type: 'generate-vector',
+          config: cfg,
+          locale: localeRef.current,
+        });
       } catch (err) {
         logError('发送 generate-vector 失败', err, { config: summarizeConfig(cfg) });
         setBusy(false);
-        setFeedback({ tone: 'error', message: '无法发送生成指令，请重试。' });
+        setFeedback({ tone: 'error', message: getUiCopy(localeRef.current).sendFailed });
       }
       return;
     }
@@ -590,17 +755,19 @@ export default function App() {
   };
 
   const primaryLabel = generating
-    ? '生成中…'
+    ? messages.footer.generating
     : compatibleItems.length > 1
-      ? `批量生成 (${compatibleItems.length})`
+      ? messages.footer.batchGenerate(compatibleItems.length)
       : config.outputFormat === 'vector'
-        ? '生成矢量'
-        : '生成像素图';
+        ? messages.footer.generateVector
+        : messages.footer.generateRaster;
 
   let primaryTitle: string | undefined;
-  if (generating) primaryTitle = '正在生成，请稍候';
-  else if (compatibleItems.length === 0) primaryTitle = '当前没有可生成的兼容图层';
-  else if (spacingRange.exceedsLimit) primaryTitle = '当前格距超过 50,000 格上限，请增大格距';
+  if (generating) primaryTitle = copy.primaryGeneratingTitle;
+  else if (compatibleItems.length === 0) primaryTitle = copy.primaryNoCompatibleTitle;
+  else if (spacingRange.exceedsLimit) {
+    primaryTitle = copy.primaryExceedsTitle(VECTOR_CELL_LIMIT.toLocaleString('en-US'));
+  }
 
   const progressPct =
     generating && progress
@@ -610,21 +777,37 @@ export default function App() {
       : 0;
 
   const progressLabel = (() => {
-    if (!progress) return '准备中…';
-    const verb = progress.phase === 'render' ? '渲染像素图' : '生成中';
+    if (!progress) return copy.preparingLabel;
+    const verb = progress.phase === 'render' ? copy.renderingRaster : copy.generatingVerb;
     const total = progress.total > 0 ? progress.total : compatibleItems.length;
     if (progress.current <= 0 || total <= 0) return `${verb}…`;
     const current = Math.min(progress.current, total);
-    const name = progress.name && progress.name !== '准备中' ? ` · ${progress.name}` : '';
+    const name = progress.name ? ` · ${progress.name}` : '';
     return `${verb} ${current}/${total}${name}`;
   })();
 
   const restored = !!selection.restoredFromResult && compatibleItems.length > 0;
+  const nextLocale: Locale = locale === 'en' ? 'zh' : 'en';
+  const showRandomGradient = mode === 'gradient' && compatibleItems.length > 0;
+
+  const randomGradientButton = showRandomGradient ? (
+    <button
+      type="button"
+      className="strip-action"
+      onClick={handleRandomGradient}
+      disabled={generating}
+      title={messages.gradient.randomGradientTitle}
+      aria-label={messages.gradient.randomGradientTitle}
+    >
+      <ShuffleIcon size={10} />
+      <span>{messages.gradient.randomGradient}</span>
+    </button>
+  ) : null;
 
   return (
-    <div className="app" ref={appRef} data-mode={mode}>
+    <div className="app" ref={appRef} data-mode={mode} data-locale={locale}>
       <header className="topbar">
-        <div className="mode-tabs" role="tablist" aria-label="转换模式">
+        <div className="mode-tabs" role="tablist" aria-label={copy.modeTabsAria}>
           <button
             ref={el => {
               tabRefs.current.gradient = el;
@@ -635,13 +818,14 @@ export default function App() {
             className="mode-tab"
             aria-selected={mode === 'gradient'}
             aria-controls="dither-panel"
+            aria-label={messages.tabs.gradientAria}
             tabIndex={mode === 'gradient' ? 0 : -1}
             disabled={generating}
             onClick={() => handleModeChange('gradient')}
             onKeyDown={handleTabKeyDown}
           >
             <GradientIcon size={13} />
-            渐变转仿色
+            {messages.tabs.gradient}
           </button>
           <button
             ref={el => {
@@ -653,15 +837,39 @@ export default function App() {
             className="mode-tab"
             aria-selected={mode === 'solid'}
             aria-controls="dither-panel"
+            aria-label={messages.tabs.solidAria}
             tabIndex={mode === 'solid' ? 0 : -1}
             disabled={generating}
             onClick={() => handleModeChange('solid')}
             onKeyDown={handleTabKeyDown}
           >
             <SwatchIcon size={13} />
-            色块转仿色
+            {messages.tabs.solid}
           </button>
         </div>
+        <button
+          type="button"
+          className="lang-toggle"
+          onClick={handleToggleLocale}
+          aria-label={copy.langSwitchAria(nextLocale)}
+          title={copy.langSwitchAria(nextLocale)}
+        >
+          <span
+            className={locale === 'en' ? 'lang-option is-active' : 'lang-option'}
+            aria-hidden="true"
+          >
+            EN
+          </span>
+          <span className="lang-sep" aria-hidden="true">
+            /
+          </span>
+          <span
+            className={locale === 'zh' ? 'lang-option is-active' : 'lang-option'}
+            aria-hidden="true"
+          >
+            中
+          </span>
+        </button>
       </header>
 
       <div
@@ -670,81 +878,101 @@ export default function App() {
         role="tabpanel"
         aria-labelledby={`mode-tab-${mode}`}
       >
-        <section className="preview-section" aria-label="实时预览">
+        <section className="preview-section" aria-label={copy.previewAria}>
           <PreviewCanvas
             items={compatibleItems}
             activeItem={activeItem}
             activeIndex={safeIndex}
             config={config}
             mode={mode}
+            locale={locale}
             totalSelected={selection.totalSelected}
             otherMode={otherModeAvailable}
+            disabled={generating}
             onCycle={handleCycle}
             onSwitchMode={handleModeChange}
+            onFillRandomGradient={handleRandomGradient}
           />
           <div className="selection-strip">
             {restored ? (
               <>
-                <span
-                  className="selection-main selection-restored"
-                  title="正在编辑已有结果，参数已从结果组回填"
-                >
+                <span className="selection-main selection-restored" title={copy.restoredTitle}>
                   <RefreshIcon size={11} />
-                  <span className="selection-text">正在编辑已有结果</span>
+                  <span className="selection-text">
+                    {messages.footer.editingExistingResult}
+                  </span>
                 </span>
-                <span className="selection-side">已回填参数</span>
+                <div className="selection-actions">
+                  <span className="selection-side">{copy.restoredSide}</span>
+                  {randomGradientButton}
+                </div>
               </>
             ) : activeItem && compatibleItems.length > 1 ? (
               <>
                 <span
                   className="selection-main"
-                  title={`已选 ${selection.totalSelected} 个图层，预览首个`}
+                  title={`${copy.multiTitle(selection.totalSelected)}${
+                    selection.skippedCount > 0 ? ` · ${copy.skipped(selection.skippedCount)}` : ''
+                  }`}
                 >
                   <LayersIcon size={11} />
                   <span className="selection-text">
-                    已选 {selection.totalSelected} 个图层 · 预览首个
+                    {randomGradientButton
+                      ? copy.layersSelectedCompact(selection.totalSelected)
+                      : messages.footer.layersSelected(selection.totalSelected)}
                   </span>
                 </span>
-                {selection.skippedCount > 0 && (
-                  <span className="selection-side">跳过 {selection.skippedCount} 个</span>
-                )}
+                <div className="selection-actions">
+                  {!randomGradientButton && selection.skippedCount > 0 && (
+                    <span className="selection-side">{copy.skipped(selection.skippedCount)}</span>
+                  )}
+                  {randomGradientButton}
+                </div>
               </>
             ) : activeItem ? (
               <>
                 <span className="selection-main" title={activeItem.name}>
                   <span className="selection-text">{activeItem.name}</span>
                 </span>
-                {selection.skippedCount > 0 && (
-                  <span className="selection-side">跳过 {selection.skippedCount} 个</span>
-                )}
+                <div className="selection-actions">
+                  {selection.skippedCount > 0 && (
+                    <span className="selection-side">{copy.skipped(selection.skippedCount)}</span>
+                  )}
+                  {randomGradientButton}
+                </div>
               </>
             ) : (
-              <span className="selection-main">
-                <span className="selection-text">
-                  {selection.totalSelected > 0
-                    ? `已选 ${selection.totalSelected} 个图层 · 无兼容图层`
-                    : '未选择图层'}
+              <>
+                <span className="selection-main">
+                  <span className="selection-text">
+                    {selection.totalSelected > 0
+                      ? copy.selectedNoCompatible(selection.totalSelected)
+                      : copy.noSelection}
+                  </span>
                 </span>
-              </span>
+                {selection.skippedCount > 0 && (
+                  <span className="selection-side">{copy.skipped(selection.skippedCount)}</span>
+                )}
+              </>
             )}
           </div>
         </section>
 
-        <main className="scroll-area" aria-label="仿色参数">
-          <section className="section" aria-label="输出设置">
+        <main className="scroll-area" aria-label={copy.settingsAria}>
+          <section className="section" aria-label={copy.outputSectionAria}>
             <div className="field-row">
-              <span className="field-label">输出格式</span>
-              <div className="segmented" role="group" aria-label="输出格式">
-                {OUTPUT_OPTIONS.map(option => (
+              <span className="field-label">{messages.output.label}</span>
+              <div className="segmented" role="group" aria-label={messages.output.label}>
+                {OUTPUT_VALUES.map(value => (
                   <button
-                    key={option.value}
+                    key={value}
                     type="button"
                     className="segmented-option"
-                    aria-pressed={config.outputFormat === option.value}
+                    aria-pressed={config.outputFormat === value}
                     disabled={generating}
-                    onClick={() => updateConfig({ outputFormat: option.value })}
+                    onClick={() => updateConfig({ outputFormat: value })}
                   >
-                    {option.label}
+                    {value === 'vector' ? messages.output.vector : messages.output.raster}
                   </button>
                 ))}
               </div>
@@ -752,7 +980,7 @@ export default function App() {
 
             <div className="field-row">
               <label className="field-label" htmlFor="algorithm-select">
-                算法
+                {copy.algorithm}
               </label>
               <div className="select-wrap">
                 <select
@@ -762,14 +990,18 @@ export default function App() {
                   disabled={generating}
                   onChange={event => {
                     const value = event.target.value as DitherAlgorithm;
-                    if (ALGORITHM_OPTIONS.some(option => option.value === value)) {
+                    if (ALGORITHM_VALUES.includes(value)) {
                       updateConfig({ algorithm: value });
                     }
                   }}
                 >
-                  {ALGORITHM_OPTIONS.map(option => (
-                    <option key={option.value} value={option.value}>
-                      {option.label}
+                  {ALGORITHM_VALUES.map(value => (
+                    <option
+                      key={value}
+                      value={value}
+                      title={messages.algorithms[value].description}
+                    >
+                      {messages.algorithms[value].name}
                     </option>
                   ))}
                 </select>
@@ -782,7 +1014,7 @@ export default function App() {
             {showSeed && (
               <div className="field-row">
                 <label className="field-label" htmlFor="seed-input">
-                  随机种子
+                  {copy.seed}
                 </label>
                 <div className="seed-controls">
                   <input
@@ -809,8 +1041,8 @@ export default function App() {
                     className="icon-btn"
                     onClick={handleRandomSeed}
                     disabled={generating}
-                    aria-label="随机生成种子"
-                    title="随机生成种子"
+                    aria-label={copy.randomSeedTitle}
+                    title={copy.randomSeedTitle}
                   >
                     <DiceIcon size={14} />
                   </button>
@@ -822,6 +1054,7 @@ export default function App() {
           <SpacingControl
             config={config}
             range={spacingRange}
+            locale={locale}
             disabled={generating || !activeItem}
             onChange={handleSizeChange}
             onUseRaster={() => updateConfig({ outputFormat: 'raster' })}
@@ -830,6 +1063,7 @@ export default function App() {
           {mode === 'solid' && (
             <ColorPairControl
               config={config}
+              locale={locale}
               disabled={generating}
               canReset={canResetPair}
               onChange={updateConfig}
@@ -837,12 +1071,12 @@ export default function App() {
             />
           )}
 
-          <section className="section" aria-label="图层选项">
+          <section className="section" aria-label={copy.layerOptionsAria}>
             <div className="check-list">
               {config.outputFormat === 'vector' && (
                 <label
                   className={generating ? 'check-row is-disabled' : 'check-row'}
-                  title="将同一颜色相邻的格子合并为一个矢量轮廓，减少节点数量"
+                  title={copy.mergeTitle}
                 >
                   <input
                     type="checkbox"
@@ -850,12 +1084,12 @@ export default function App() {
                     disabled={generating}
                     onChange={event => updateConfig({ merge: event.target.checked })}
                   />
-                  <span>合并相邻同色轮廓</span>
+                  <span>{messages.options.merge}</span>
                 </label>
               )}
               <label
                 className={generating ? 'check-row is-disabled' : 'check-row'}
-                title="生成后隐藏原始图层，便于对比结果"
+                title={copy.hideOriginalTitle}
               >
                 <input
                   type="checkbox"
@@ -863,7 +1097,7 @@ export default function App() {
                   disabled={generating}
                   onChange={event => updateConfig({ hideOriginal: event.target.checked })}
                 />
-                <span>隐藏原图层</span>
+                <span>{messages.options.hideOriginal}</span>
               </label>
             </div>
           </section>
@@ -875,6 +1109,7 @@ export default function App() {
           <div
             className={`feedback feedback--${feedback.tone}`}
             role={feedback.tone === 'error' ? 'alert' : 'status'}
+            onClick={() => setFeedback(null)}
           >
             {feedback.tone === 'success' ? (
               <CheckIcon size={13} className="feedback-icon" />
@@ -888,8 +1123,8 @@ export default function App() {
               type="button"
               className="feedback-close"
               onClick={() => setFeedback(null)}
-              aria-label="关闭提示"
-              title="关闭"
+              aria-label={copy.closeNotice}
+              title={copy.close}
             >
               <CloseIcon size={11} />
             </button>
@@ -920,7 +1155,7 @@ export default function App() {
                 disabled={generating}
               >
                 <RefreshIcon size={12} />
-                刷新
+                {messages.footer.refresh}
               </button>
             )}
           </div>

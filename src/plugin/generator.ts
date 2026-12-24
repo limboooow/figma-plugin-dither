@@ -1,9 +1,16 @@
 import { rgbToHex } from '../shared/color';
-import { PLUGIN_DATA_KEY } from '../shared/constants';
+import { normalizeSpacing, PLUGIN_DATA_KEY } from '../shared/constants';
+import { DEFAULT_LOCALE, getMessages } from '../shared/i18n';
 import { extractUnmergedRects, traceMergedPathsByColor } from '../core/contour';
 import { computeSpacingRange, generateDitherGrid } from '../core/dither';
 import type { RasterPayloadItem, SavedPluginMetadata } from '../shared/messages';
-import type { DitherConfig, DitherMode, RGBA, SourceNodeInfo } from '../shared/types';
+import type {
+  DitherConfig,
+  DitherMode,
+  Locale,
+  RGBA,
+  SourceNodeInfo,
+} from '../shared/types';
 import type { ResolvedTarget } from './selection';
 import { logError, logInfo } from './logger';
 
@@ -96,7 +103,7 @@ function clearPluginMetadata(node: BaseNode): void {
 }
 
 /** 绕开群组：Figma 的 relativeTransform 以“容器父级”（页面/Frame/Component/Instance）为参照 */
-function resolvePlacement(target: ResolvedTarget): Placement {
+function resolvePlacement(target: ResolvedTarget, locale: Locale): Placement {
   const { sourceNode, previousResultNode } = target;
   const previous =
     previousResultNode &&
@@ -115,7 +122,7 @@ function resolvePlacement(target: ResolvedTarget): Placement {
 
   const parent = sourceNode.parent;
   if (!parent) {
-    throw new Error(`无法定位图层“${sourceNode.name}”的父容器。`);
+    throw new Error(getMessages(locale).plugin.invalidNodeSize(sourceNode.name));
   }
   const sourceIndex = parent.children.indexOf(sourceNode);
   return {
@@ -245,45 +252,48 @@ function removeNodeSafely(node: SceneNode | null | undefined): void {
 export function generateVectorForTarget(
   target: ResolvedTarget,
   config: DitherConfig,
+  locale: Locale = DEFAULT_LOCALE,
 ): GroupNode | null {
   const startedAt = Date.now();
+  const messages = getMessages(locale);
   const { sourceNode, info } = target;
+  const step = normalizeSpacing(config.size);
+  const normalizedConfig: DitherConfig = config.size === step ? config : { ...config, size: step };
 
   if (sourceNode.removed) {
-    throw new Error(`图层“${info.name}”已被删除，无法生成。`);
+    throw new Error(messages.plugin.invalidNodeSize(info.name));
   }
   if (!isTargetCompatible(info, config.mode)) {
     throw new Error(
       config.mode === 'gradient'
-        ? `图层“${sourceNode.name}”没有可用的渐变填充，无法以渐变模式生成。`
-        : `图层“${sourceNode.name}”没有可用的纯色填充，无法以双色模式生成。`,
+        ? messages.plugin.noGradientFill(sourceNode.name)
+        : messages.plugin.noSolidFill(sourceNode.name),
     );
   }
 
   const width = sourceNode.width;
   const height = sourceNode.height;
   if (!(width > 0) || !(height > 0)) {
-    throw new Error(`图层“${sourceNode.name}”尺寸无效，无法生成点阵。`);
+    throw new Error(messages.plugin.invalidNodeSize(sourceNode.name));
   }
 
-  const spacing = computeSpacingRange(width, height, config.size);
+  const spacing = computeSpacingRange(width, height, step);
   if (spacing.exceedsLimit) {
     const minStep = Math.ceil(spacing.minStep * 100) / 100;
     throw new Error(
-      `图层“${sourceNode.name}”在格距 ${config.size}px 下超过 ${spacing.limit} 格上限，` +
-        `请将格距增大到至少 ${minStep}px，或切换为像素图模式后重试。`,
+      messages.plugin.exceedsCellLimit(sourceNode.name, step, spacing.limit, minStep),
     );
   }
 
   const grid = generateDitherGrid({
     width,
     height,
-    config,
+    config: normalizedConfig,
     gradient: info.gradient,
     solid: info.solid,
   });
 
-  const placement = resolvePlacement(target);
+  const placement = resolvePlacement(target, locale);
   const sourceTransform = cloneTransform(sourceNode.absoluteTransform);
   const contentNodes: SceneNode[] = [];
   let maskNode: SceneNode | null = null;
@@ -373,13 +383,13 @@ export function generateVectorForTarget(
     mask.isMask = true;
     mask.maskType = 'ALPHA';
 
-    group.name = `点阵仿色 · ${sourceNode.name}`;
+    group.name = messages.plugin.layerName(sourceNode.name);
     const sourceOpacity = getNodeOpacity(sourceNode, info.opacity);
     group.opacity =
       config.mode === 'gradient'
         ? sourceOpacity * (info.gradient?.opacity ?? 1)
         : sourceOpacity;
-    writeResultMetadata(group, sourceNode.id, config);
+    writeResultMetadata(group, sourceNode.id, normalizedConfig);
   } catch (error) {
     logError('error', error, {
       context: 'generate:vector',
@@ -387,7 +397,7 @@ export function generateVectorForTarget(
       nodeName: sourceNode.name,
       mode: config.mode,
       merge: config.merge,
-      size: config.size,
+      size: step,
     });
     if (group) {
       removeNodeSafely(group);
@@ -427,34 +437,38 @@ export function generateRasterForTarget(
   target: ResolvedTarget,
   config: DitherConfig,
   rasterItem: RasterPayloadItem,
+  locale: Locale = DEFAULT_LOCALE,
 ): SceneNode {
   const startedAt = Date.now();
+  const messages = getMessages(locale);
   const { sourceNode, info } = target;
+  const step = normalizeSpacing(config.size);
+  const normalizedConfig: DitherConfig = config.size === step ? config : { ...config, size: step };
 
   if (sourceNode.removed) {
-    throw new Error(`图层“${info.name}”已被删除，无法生成。`);
+    throw new Error(messages.plugin.invalidNodeSize(info.name));
   }
   if (!isTargetCompatible(info, config.mode)) {
     throw new Error(
       config.mode === 'gradient'
-        ? `图层“${sourceNode.name}”没有可用的渐变填充，无法以渐变模式生成。`
-        : `图层“${sourceNode.name}”没有可用的纯色填充，无法以双色模式生成。`,
+        ? messages.plugin.noGradientFill(sourceNode.name)
+        : messages.plugin.noSolidFill(sourceNode.name),
     );
   }
   if (!rasterItem || !rasterItem.bytes || rasterItem.bytes.length === 0) {
-    throw new Error(`缺少图层“${sourceNode.name}”的像素图数据，无法生成。`);
+    throw new Error(messages.plugin.missingGradientData);
   }
 
-  const placement = resolvePlacement(target);
+  const placement = resolvePlacement(target, locale);
   const image = figma.createImage(rasterItem.bytes);
   let clone: SceneNode | null = null;
 
   try {
     clone = sourceNode.clone();
     clone.visible = true;
-    clone.name = `点阵仿色 · ${sourceNode.name}`;
+    clone.name = messages.plugin.layerName(sourceNode.name);
     if (!supportsFills(clone)) {
-      throw new Error(`图层“${sourceNode.name}”不支持替换为图像填充。`);
+      throw new Error(messages.plugin.invalidNodeSize(sourceNode.name));
     }
     const paintOpacity = config.mode === 'gradient' ? (info.gradient?.opacity ?? 1) : 1;
     clone.fills = [
@@ -466,13 +480,14 @@ export function generateRasterForTarget(
       },
     ];
     clearPluginMetadata(clone);
-    writeResultMetadata(clone, sourceNode.id, config);
+    writeResultMetadata(clone, sourceNode.id, normalizedConfig);
   } catch (error) {
     logError('error', error, {
       context: 'generate:raster:prepare',
       nodeId: sourceNode.id,
       nodeName: sourceNode.name,
       mode: config.mode,
+      size: step,
     });
     removeNodeSafely(clone);
     throw error;

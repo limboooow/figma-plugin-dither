@@ -170,6 +170,8 @@ input[type='range']:focus-visible {
 .pager-btn,
 .inline-action,
 .secondary-btn,
+.strip-action,
+.lang-toggle,
 .check-row {
   user-select: none;
 }
@@ -179,12 +181,14 @@ input[type='range']:focus-visible {
 .topbar {
   flex: none;
   display: flex;
+  align-items: stretch;
   border-bottom: 1px solid var(--d-border);
   background: var(--d-bg);
 }
 
 .mode-tabs {
   flex: 1;
+  min-width: 0;
   display: flex;
 }
 
@@ -203,6 +207,7 @@ input[type='range']:focus-visible {
   font-size: 12px;
   font-weight: 500;
   line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
   transition:
     color 0.12s ease,
@@ -237,6 +242,53 @@ input[type='range']:focus-visible {
 .mode-tab:disabled {
   color: var(--d-text-tertiary);
   cursor: default;
+}
+
+/* 顶部栏右侧极简语言切换（EN / 中） */
+
+.lang-toggle {
+  flex: none;
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 22px;
+  margin: 0 8px 0 2px;
+  padding: 0 5px;
+  border: 1px solid var(--d-border);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--d-text-tertiary);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.lang-toggle:hover {
+  background: var(--d-bg-hover);
+  border-color: var(--d-border-strong);
+  color: var(--d-text-secondary);
+}
+
+.lang-option {
+  padding: 0 1px;
+  color: var(--d-text-tertiary);
+}
+
+.lang-option.is-active {
+  color: var(--d-text);
+  font-weight: 600;
+}
+
+.lang-sep {
+  color: var(--d-text-tertiary);
+  opacity: 0.6;
 }
 
 /* ------------------------------------------------------------------ 面板布局 */
@@ -388,7 +440,7 @@ input[type='range']:focus-visible {
   align-items: center;
   justify-content: center;
   gap: 2px;
-  padding: 10px 22px;
+  padding: 10px 14px;
   text-align: center;
   background: var(--d-bg-secondary);
 }
@@ -419,6 +471,7 @@ input[type='range']:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 4px;
   height: 26px;
   padding: 0 10px;
   border-radius: 5px;
@@ -428,22 +481,62 @@ input[type='range']:focus-visible {
   font-size: 11px;
   font-weight: 500;
   line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
   transition:
     background-color 0.12s ease,
-    border-color 0.12s ease;
+    border-color 0.12s ease,
+    color 0.12s ease;
 }
 
-.secondary-btn:hover {
+.secondary-btn svg {
+  flex: none;
+}
+
+.secondary-btn:hover:not(:disabled) {
   background: var(--d-bg-hover);
   border-color: var(--d-border-strong);
+}
+
+.secondary-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.secondary-btn--primary {
+  border-color: var(--d-brand);
+  background: var(--d-brand);
+  color: var(--d-on-brand);
+  font-weight: 600;
+}
+
+.secondary-btn--primary:hover:not(:disabled) {
+  border-color: var(--d-brand-hover);
+  background: var(--d-brand-hover);
+}
+
+.preview-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.preview-empty-actions .secondary-btn {
+  height: 24px;
+  margin-top: 0;
+  padding: 0 8px;
+  font-size: 10.5px;
 }
 
 .selection-strip {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
+  min-width: 0;
   min-height: 16px;
   margin-top: 6px;
   font-size: 11px;
@@ -456,9 +549,54 @@ input[type='range']:focus-visible {
   align-items: center;
   gap: 4px;
   min-width: 0;
+  flex: 0 1 auto;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.selection-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+/* 预览区下方右侧的轻量随机渐变按钮：单色图标 + 文字，视觉重量低于主 CTA */
+.strip-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 18px;
+  padding: 0 3px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--d-text-secondary);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.strip-action svg {
+  flex: none;
+}
+
+.strip-action:hover:not(:disabled) {
+  background: var(--d-bg-hover);
+  color: var(--d-text);
+}
+
+.strip-action:disabled {
+  color: var(--d-text-tertiary);
+  opacity: 0.6;
+  cursor: default;
 }
 
 .selection-main svg {
@@ -486,7 +624,7 @@ input[type='range']:focus-visible {
 
 .field-row {
   display: grid;
-  grid-template-columns: 64px minmax(0, 1fr);
+  grid-template-columns: 84px minmax(0, 1fr);
   align-items: center;
   gap: 8px;
   min-height: 28px;
@@ -755,7 +893,7 @@ input[type='range']:focus-visible {
 
 .spacing-head {
   display: grid;
-  grid-template-columns: 64px minmax(0, 1fr);
+  grid-template-columns: 84px minmax(0, 1fr);
   align-items: center;
   gap: 8px;
 }
@@ -1079,6 +1217,7 @@ input[type='range']:focus-visible {
   display: flex;
   align-items: flex-start;
   gap: 6px;
+  cursor: pointer;
   padding: 7px 12px;
   border-bottom: 1px solid var(--d-border);
   font-size: 11px;

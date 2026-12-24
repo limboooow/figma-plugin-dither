@@ -1,5 +1,5 @@
 {
-  "name": "点阵仿色",
+  "name": "Dither Vector",
   "id": "dither-vector-figma-plugin",
   "api": "1.0.0",
   "main": "dist/code.js",

@@ -1,10 +1,13 @@
 import { hexToRgb } from '../../shared/color';
-import type { DitherConfig } from '../../shared/types';
+import { getMessages } from '../../shared/i18n';
+import type { DitherConfig, Locale } from '../../shared/types';
+import { getUiCopy } from '../copy';
 import { RefreshIcon } from '../icons';
 import { RangeInput } from './RangeInput';
 
 interface ColorPairControlProps {
   config: DitherConfig;
+  locale: Locale;
   disabled?: boolean;
   canReset: boolean;
   onChange: (patch: Partial<DitherConfig>) => void;
@@ -40,10 +43,11 @@ interface SwatchProps {
   color: string;
   opacity: number;
   disabled: boolean;
+  ariaLabel: string;
   onColorChange: (hex: string) => void;
 }
 
-function PairSwatch({ label, color, opacity, disabled, onColorChange }: SwatchProps) {
+function PairSwatch({ label, color, opacity, disabled, ariaLabel, onColorChange }: SwatchProps) {
   const hex = normalizeHex(color);
   return (
     <label className={disabled ? 'swatch is-disabled' : 'swatch'}>
@@ -63,7 +67,7 @@ function PairSwatch({ label, color, opacity, disabled, onColorChange }: SwatchPr
         type="color"
         value={hex}
         disabled={disabled}
-        aria-label={`颜色 ${label}，${hex}`}
+        aria-label={ariaLabel}
         onChange={event => onColorChange(normalizeHex(event.target.value))}
       />
     </label>
@@ -72,29 +76,33 @@ function PairSwatch({ label, color, opacity, disabled, onColorChange }: SwatchPr
 
 export function ColorPairControl({
   config,
+  locale,
   disabled = false,
   canReset,
   onChange,
   onReset,
 }: ColorPairControlProps) {
+  const messages = getMessages(locale);
+  const copy = getUiCopy(locale);
+
   const hexA = normalizeHex(config.colorA);
   const hexB = normalizeHex(config.colorB);
   const ratioB = clampPercent(config.mixRatio);
   const ratioA = 100 - ratioB;
 
   return (
-    <section className="section color-section" aria-label="双色设置">
+    <section className="section color-section" aria-label={copy.colorPairSectionAria}>
       <div className="section-head">
-        <span className="field-label">双色</span>
+        <span className="field-label">{messages.solid.colorPair}</span>
         <button
           type="button"
           className="text-btn"
           onClick={onReset}
           disabled={disabled || !canReset}
-          title={canReset ? '根据源图层颜色重新生成双色' : '选择纯色图层后可重置双色'}
+          title={canReset ? messages.solid.resetTitle : messages.solid.resetDisabledTitle}
         >
           <RefreshIcon size={11} />
-          重置双色
+          {messages.solid.reset}
         </button>
       </div>
 
@@ -105,10 +113,11 @@ export function ColorPairControl({
             color={config.colorA}
             opacity={config.opacityA}
             disabled={disabled}
+            ariaLabel={copy.swatchAria('A', hexA)}
             onColorChange={value => onChange({ colorA: value })}
           />
           <div className="mini-head">
-            <span>不透明度</span>
+            <span>{messages.solid.opacity}</span>
             <span className="num">{clampPercent(config.opacityA)}%</span>
           </div>
           <RangeInput
@@ -118,7 +127,7 @@ export function ColorPairControl({
             value={clampPercent(config.opacityA)}
             disabled={disabled}
             onChange={value => onChange({ opacityA: clampPercent(value) })}
-            aria-label="颜色 A 不透明度"
+            aria-label={copy.opacityAria('A')}
           />
         </div>
 
@@ -128,10 +137,11 @@ export function ColorPairControl({
             color={config.colorB}
             opacity={config.opacityB}
             disabled={disabled}
+            ariaLabel={copy.swatchAria('B', hexB)}
             onColorChange={value => onChange({ colorB: value })}
           />
           <div className="mini-head">
-            <span>不透明度</span>
+            <span>{messages.solid.opacity}</span>
             <span className="num">{clampPercent(config.opacityB)}%</span>
           </div>
           <RangeInput
@@ -141,7 +151,7 @@ export function ColorPairControl({
             value={clampPercent(config.opacityB)}
             disabled={disabled}
             onChange={value => onChange({ opacityB: clampPercent(value) })}
-            aria-label="颜色 B 不透明度"
+            aria-label={copy.opacityAria('B')}
           />
         </div>
       </div>
@@ -175,7 +185,7 @@ export function ColorPairControl({
           value={ratioB}
           disabled={disabled}
           onChange={value => onChange({ mixRatio: clampPercent(value) })}
-          aria-label="B 色面积占比"
+          aria-label={copy.mixRatioAria}
         />
       </div>
     </section>

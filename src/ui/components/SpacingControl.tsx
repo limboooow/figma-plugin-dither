@@ -1,37 +1,28 @@
 import { useRef, useState } from 'react';
 import type { SpacingRange } from '../../core/dither';
-import { VECTOR_CELL_LIMIT } from '../../shared/constants';
-import type { DitherConfig } from '../../shared/types';
+import { MAX_SPACING, MIN_SPACING, VECTOR_CELL_LIMIT, normalizeSpacing } from '../../shared/constants';
+import { getMessages } from '../../shared/i18n';
+import type { DitherConfig, Locale } from '../../shared/types';
+import { getUiCopy } from '../copy';
 import { AlertIcon } from '../icons';
 import { RangeInput } from './RangeInput';
 
 interface SpacingControlProps {
   config: DitherConfig;
   range: SpacingRange;
+  locale: Locale;
   disabled?: boolean;
   onChange: (size: number) => void;
   onUseRaster: () => void;
 }
 
 const SLIDER_STEPS = 1000;
-const SIZE_PRECISION = 1000;
 
-function formatStep(value: number): string {
-  if (!Number.isFinite(value)) return '0';
-  return String(Math.round(value * SIZE_PRECISION) / SIZE_PRECISION);
-}
-
-/** 与 Old Dither 一致：最小格距向上取整到 0.001px，保证滑块最小值不超限 */
-function roundedMin(minStep: number): number {
-  return Math.ceil(minStep * SIZE_PRECISION) / SIZE_PRECISION;
-}
-
-/** 对数映射：slider 0..1000 → min * (max / min)^(t / 1000) */
+/** 对数映射：slider 0..1000 → [min, max] 区间内的整数格距 */
 function sliderToSize(t: number, min: number, max: number): number {
   if (!(max > min)) return min;
   const raw = min * Math.pow(max / min, t / SLIDER_STEPS);
-  const rounded = Math.round(raw * SIZE_PRECISION) / SIZE_PRECISION;
-  return Math.min(max, Math.max(min, rounded));
+  return Math.min(max, Math.max(min, Math.round(raw)));
 }
 
 function sizeToSlider(size: number, min: number, max: number): number {
@@ -40,45 +31,93 @@ function sizeToSlider(size: number, min: number, max: number): number {
   return Math.min(SLIDER_STEPS, Math.max(0, Math.round(t)));
 }
 
+/** 只保留十进制数字字符 */
+function digitsOnly(raw: string): string {
+  return raw.replace(/\D+/g, '');
+}
+
 export function SpacingControl({
   config,
   range,
+  locale,
   disabled = false,
   onChange,
   onUseRaster,
 }: SpacingControlProps) {
   const [draft, setDraft] = useState<string | null>(null);
+  const [dragSlider, setDragSlider] = useState<number | null>(null);
+  const draggingRef = useRef(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
-  const min = roundedMin(range.minStep);
-  const max = Math.max(min, range.maxStep);
-  const sliderValue = sizeToSlider(config.size, min, max);
+  const messages = getMessages(locale);
+  const copy = getUiCopy(locale);
+
+  // 纯整数格距：滑块与输入框都严格落在 [min, max] 正整数区间
+  const min = Math.min(MAX_SPACING, Math.max(MIN_SPACING, Math.ceil(range.minStep)));
+  const max = Math.min(MAX_SPACING, Math.max(min, Math.floor(range.maxStep)));
+  const size = normalizeSpacing(config.size);
+  const sliderValue = sizeToSlider(size, min, max);
   const sliderDisabled = disabled || !(max > min);
-  const shown = draft ?? formatStep(config.size);
+  const shown = draft ?? String(size);
   const limit = range.limit || VECTOR_CELL_LIMIT;
   const cellsLabel = range.cells.toLocaleString('en-US');
+  const limitLabel = limit.toLocaleString('en-US');
   const isVector = config.outputFormat === 'vector';
 
+  const commitDraft = () => {
+    if (draft !== null && draft !== '') {
+      const parsed = Number(draft);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        const normalized = normalizeSpacing(parsed);
+        if (normalized !== config.size) onChange(normalized);
+      }
+    }
+    setDraft(null);
+  };
+
   const handleTextChange = (raw: string) => {
-    setDraft(raw);
-    const normalized = raw.trim().replace(',', '.');
-    if (!normalized) return;
-    const parsed = Number(normalized);
+    const digits = digitsOnly(raw);
+    setDraft(digits);
+    if (!digits) return;
+    const parsed = Number(digits);
     if (!Number.isFinite(parsed) || parsed <= 0) return;
-    const rounded = Math.round(parsed * SIZE_PRECISION) / SIZE_PRECISION;
-    if (rounded > 0) onChange(rounded);
+    const normalized = normalizeSpacing(parsed);
+    if (normalized === config.size) return;
+    onChange(normalized);
+  };
+
+  const endSliderDrag = () => {
+    draggingRef.current = false;
+    setDragSlider(null);
   };
 
   const handleSliderChange = (value: number) => {
-    setDraft(null);
-    onChange(sliderToSize(value, min, max));
+    if (draggingRef.current) {
+      // 拖动期间本地值 1:1 跟手，不受整数格距量化影响，避免受控 value 回弹
+      setDragSlider(value);
+    }
+    const nextSize = sliderToSize(value, min, max);
+    if (nextSize !== size) {
+      setDraft(null);
+      onChange(nextSize);
+      return;
+    }
+    if (draggingRef.current) return;
+    // 键盘等非拖动输入落入同一个整数区间时，按方向至少步进 1 px
+    const delta = value - sliderValue;
+    if (delta === 0) return;
+    const stepped = Math.min(max, Math.max(min, size + (delta > 0 ? 1 : -1)));
+    if (stepped !== size) {
+      setDraft(null);
+      onChange(stepped);
+    }
   };
 
   return (
-    <section className="section spacing-section" aria-label="格距">
+    <section className="section spacing-section" aria-label={messages.spacing.label}>
       <div className="spacing-head">
         <label className="field-label" htmlFor="spacing-size">
-          格距
+          {messages.spacing.label}
         </label>
         <div className="spacing-input-wrap">
           <input
@@ -86,14 +125,15 @@ export function SpacingControl({
             id="spacing-size"
             className="text-input spacing-input"
             type="text"
-            inputMode="decimal"
+            inputMode="numeric"
+            pattern="[0-9]*"
             autoComplete="off"
             spellCheck={false}
             value={shown}
             disabled={disabled}
             aria-describedby="spacing-hint"
             onChange={event => handleTextChange(event.target.value)}
-            onBlur={() => setDraft(null)}
+            onBlur={commitDraft}
             onKeyDown={event => {
               if (event.key === 'Enter') {
                 event.currentTarget.blur();
@@ -114,16 +154,22 @@ export function SpacingControl({
         min={0}
         max={SLIDER_STEPS}
         step={1}
-        value={sliderValue}
+        value={dragSlider ?? sliderValue}
         disabled={sliderDisabled}
+        onPointerDown={() => {
+          draggingRef.current = true;
+        }}
+        onPointerUp={endSliderDrag}
+        onPointerCancel={endSliderDrag}
+        onLostPointerCapture={endSliderDrag}
+        onBlur={endSliderDrag}
         onChange={handleSliderChange}
-        aria-label="格距滑块"
+        aria-label={copy.spacingSliderAria}
         aria-describedby="spacing-hint"
       />
 
       <p id="spacing-hint" className="hint">
-        可用范围 {formatStep(min)}–{formatStep(max)} px · 约 {cellsLabel} /{' '}
-        {limit.toLocaleString('en-US')} 格
+        {messages.spacing.range(min, max, cellsLabel, limitLabel)}
       </p>
 
       {range.exceedsLimit && (
@@ -131,14 +177,14 @@ export function SpacingControl({
           <AlertIcon size={13} className="limit-icon" />
           <div className="limit-body">
             <span className="limit-text">
-              当前 {cellsLabel} 格，已超过 {limit.toLocaleString('en-US')} 格上限。
+              {messages.spacing.exceedsLimit(cellsLabel, limitLabel)}
             </span>
             {isVector ? (
               <button type="button" className="inline-action" onClick={onUseRaster}>
-                改用像素图
+                {messages.spacing.useRaster}
               </button>
             ) : (
-              <span className="limit-text">请增大格距后再生成。</span>
+              <span className="limit-text">{messages.spacing.increaseSpacing}</span>
             )}
           </div>
         </div>

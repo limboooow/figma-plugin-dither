@@ -4,7 +4,35 @@ import { evaluateGradientT, sampleGradientStops, sortStopsByPosition } from '../
 import { cellCount, computeSpacingRange, generateDitherGrid, type DitherGrid } from '../src/core/dither';
 import { extractUnmergedRects, traceMergedPathsByColor } from '../src/core/contour';
 import { hexToRgb, nearbyPair, rgbToHex } from '../src/shared/color';
-import { DEFAULT_CONFIG, PLUGIN_DATA_KEY, VECTOR_CELL_LIMIT } from '../src/shared/constants';
+import {
+  DEFAULT_CONFIG,
+  MAX_SPACING,
+  MIN_SPACING,
+  normalizeSpacing,
+  PLUGIN_DATA_KEY,
+  VECTOR_CELL_LIMIT,
+} from '../src/shared/constants';
+import {
+  CURATED_GRADIENT_PALETTES,
+  generateHarmoniousGradientStops,
+  generateOklchGradientStops,
+  gradientSignature,
+  isInSrgbGamut,
+  linearToSrgb,
+  oklabToLinearSrgb,
+  oklchToOklab,
+  oklchToSafeSrgb,
+  srgbToOklch,
+  stopsFromHex,
+} from '../src/core/palette';
+import {
+  DEFAULT_LOCALE,
+  formatLayerName,
+  getLayerPrefix,
+  getMessages,
+  LOCALE_STORAGE_KEY,
+  MESSAGES,
+} from '../src/shared/i18n';
 import type {
   DitherAlgorithm,
   DitherConfig,
@@ -53,6 +81,8 @@ const ALL_ALGORITHMS: DitherAlgorithm[] = ['bayer8', 'bayer4', 'blueNoise', 'ran
 describe('shared constants & color', () => {
   it('导出的常量符合规格', () => {
     expect(VECTOR_CELL_LIMIT).toBe(50000);
+    expect(MIN_SPACING).toBe(1);
+    expect(MAX_SPACING).toBe(1000);
     expect(PLUGIN_DATA_KEY.length).toBeGreaterThan(0);
     expect(DEFAULT_CONFIG.mode).toBe('gradient');
     expect(DEFAULT_CONFIG.algorithm).toBe('bayer8');
@@ -403,7 +433,7 @@ describe('dither: cellCount & computeSpacingRange', () => {
   it('computeSpacingRange 正常与超限情况', () => {
     const ok = computeSpacingRange(100, 100, 4);
     expect(ok.cells).toBe(625);
-    expect(ok.minStep).toBe(0.5);
+    expect(ok.minStep).toBe(1);
     expect(ok.maxStep).toBe(1000);
     expect(ok.limit).toBe(VECTOR_CELL_LIMIT);
     expect(ok.exceedsLimit).toBe(false);
@@ -411,17 +441,18 @@ describe('dither: cellCount & computeSpacingRange', () => {
     const big = computeSpacingRange(10000, 10000, 1);
     expect(big.exceedsLimit).toBe(true);
     expect(big.cells).toBe(100000000);
-    // minStep 由 ceil(10000 / s)^2 ≤ 50000 决定：10000 / 223 ≈ 44.843
-    expect(big.minStep).toBeGreaterThan(44.84);
-    expect(big.minStep).toBeLessThan(44.85);
+    // minStep 为最小整数：ceil(10000 / 45)^2 = 223^2 = 49729 ≤ 50000，44 则超限
+    expect(Number.isInteger(big.minStep)).toBe(true);
+    expect(big.minStep).toBe(45);
     expect(cellCount(10000, big.minStep) ** 2).toBeLessThanOrEqual(VECTOR_CELL_LIMIT);
-    expect(cellCount(10000, big.minStep - 0.01) ** 2).toBeGreaterThan(VECTOR_CELL_LIMIT);
+    expect(cellCount(10000, big.minStep - 1) ** 2).toBeGreaterThan(VECTOR_CELL_LIMIT);
 
     const mid = computeSpacingRange(1000, 1000, 5);
     expect(mid.cells).toBe(40000);
     expect(mid.exceedsLimit).toBe(false);
-    expect(mid.minStep).toBeGreaterThan(4.48);
-    expect(mid.minStep).toBeLessThan(4.49);
+    expect(Number.isInteger(mid.minStep)).toBe(true);
+    expect(mid.minStep).toBe(5);
+    expect(cellCount(1000, 4) ** 2).toBeGreaterThan(VECTOR_CELL_LIMIT);
 
     const impossible = computeSpacingRange(1e9, 1e9, 1000);
     expect(impossible.exceedsLimit).toBe(true);
@@ -430,6 +461,47 @@ describe('dither: cellCount & computeSpacingRange', () => {
     const empty = computeSpacingRange(0, 100, 4);
     expect(empty.cells).toBe(0);
     expect(empty.exceedsLimit).toBe(false);
+  });
+
+  it('computeSpacingRange 的 minStep 始终为满足上限的最小正整数', () => {
+    const sizes: Array<[number, number]> = [
+      [100, 100],
+      [1000, 500],
+      [1234, 987],
+      [5000, 3000],
+      [20000, 8000],
+      [333.3, 777.7],
+    ];
+    for (const [w, h] of sizes) {
+      const range = computeSpacingRange(w, h, 1);
+      expect(Number.isInteger(range.minStep)).toBe(true);
+      expect(range.minStep).toBeGreaterThanOrEqual(MIN_SPACING);
+      expect(range.minStep).toBeLessThanOrEqual(MAX_SPACING);
+      const cells = (s: number) => cellCount(w, s) * cellCount(h, s);
+      expect(cells(range.minStep)).toBeLessThanOrEqual(VECTOR_CELL_LIMIT);
+      if (range.minStep > MIN_SPACING) {
+        expect(cells(range.minStep - 1)).toBeGreaterThan(VECTOR_CELL_LIMIT);
+      }
+    }
+  });
+
+  it('normalizeSpacing 边界值', () => {
+    expect(normalizeSpacing(4)).toBe(4);
+    expect(normalizeSpacing(4.4)).toBe(4);
+    expect(normalizeSpacing(4.6)).toBe(5);
+    expect(normalizeSpacing(0.2)).toBe(MIN_SPACING);
+    expect(normalizeSpacing(0.5)).toBe(MIN_SPACING);
+    expect(normalizeSpacing(1)).toBe(1);
+    expect(normalizeSpacing(999.6)).toBe(MAX_SPACING);
+    expect(normalizeSpacing(5000)).toBe(MAX_SPACING);
+    expect(normalizeSpacing(0)).toBe(DEFAULT_CONFIG.size);
+    expect(normalizeSpacing(-3)).toBe(DEFAULT_CONFIG.size);
+    expect(normalizeSpacing(NaN)).toBe(DEFAULT_CONFIG.size);
+    expect(normalizeSpacing(Infinity)).toBe(DEFAULT_CONFIG.size);
+    expect(normalizeSpacing(-Infinity)).toBe(DEFAULT_CONFIG.size);
+    for (const v of [0.3, 1.5, 2.5, 17.2, 250.9, 1001, -1]) {
+      expect(Number.isInteger(normalizeSpacing(v))).toBe(true);
+    }
   });
 });
 
@@ -991,5 +1063,367 @@ describe('contour: extractUnmergedRects', () => {
   it('全透明网格返回空数组', () => {
     const grid = makeGrid(10, 10, 5, [black], [-1, -1, -1, -1]);
     expect(extractUnmergedRects(grid)).toEqual([]);
+  });
+});
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function expectValidStops(stops: Array<{ position: number; color: RGBA }>): void {
+  expect(stops.length === 2 || stops.length === 3).toBe(true);
+  expect(stops[0].position).toBe(0);
+  expect(stops[stops.length - 1].position).toBe(1);
+  for (let i = 0; i < stops.length; i++) {
+    const { position, color } = stops[i];
+    expect(Number.isFinite(position)).toBe(true);
+    expect(position).toBeGreaterThanOrEqual(0);
+    expect(position).toBeLessThanOrEqual(1);
+    if (i > 0) expect(position).toBeGreaterThan(stops[i - 1].position);
+    for (const ch of [color.r, color.g, color.b, color.a]) {
+      expect(Number.isFinite(ch)).toBe(true);
+      expect(ch).toBeGreaterThanOrEqual(0);
+      expect(ch).toBeLessThanOrEqual(1);
+    }
+    expect(color.a).toBe(1);
+  }
+}
+
+describe('palette: OKLCH ↔ sRGB 转换', () => {
+  it('oklchToOklab / oklabToLinearSrgb / linearToSrgb 数学一致', () => {
+    const [L, a, b] = oklchToOklab(0.6, 0.15, 90);
+    expect(L).toBeCloseTo(0.6, 12);
+    expect(a).toBeCloseTo(0, 12);
+    expect(b).toBeCloseTo(0.15, 12);
+    // 白色：L=1, C=0 → sRGB 1
+    const white = oklabToLinearSrgb(1, 0, 0);
+    expect(linearToSrgb(white[0])).toBeCloseTo(1, 5);
+    expect(linearToSrgb(white[1])).toBeCloseTo(1, 5);
+    expect(linearToSrgb(white[2])).toBeCloseTo(1, 5);
+    // 黑色
+    const black = oklabToLinearSrgb(0, 0, 0);
+    expect(linearToSrgb(black[0])).toBeCloseTo(0, 12);
+    // gamma 编码端点
+    expect(linearToSrgb(0)).toBe(0);
+    expect(linearToSrgb(1)).toBeCloseTo(1, 12);
+  });
+
+  it('isInSrgbGamut 严格判定 [0,1]^3 且拒绝 NaN', () => {
+    expect(isInSrgbGamut(0, 0.5, 1)).toBe(true);
+    expect(isInSrgbGamut(-0.001, 0.5, 0.5)).toBe(false);
+    expect(isInSrgbGamut(0.5, 1.001, 0.5)).toBe(false);
+    expect(isInSrgbGamut(NaN, 0.5, 0.5)).toBe(false);
+    expect(isInSrgbGamut(0.5, Infinity, 0.5)).toBe(false);
+  });
+
+  it('oklchToSafeSrgb 随机输入全部严格落入 sRGB 且无 NaN', () => {
+    const rng = mulberry32(12345);
+    for (let i = 0; i < 500; i++) {
+      const l = rng();
+      const c = rng() * 0.4;
+      const h = rng() * 720 - 180;
+      const out = oklchToSafeSrgb(l, c, h);
+      expect(Number.isFinite(out.r)).toBe(true);
+      expect(Number.isFinite(out.g)).toBe(true);
+      expect(Number.isFinite(out.b)).toBe(true);
+      expect(out.r).toBeGreaterThanOrEqual(0);
+      expect(out.r).toBeLessThanOrEqual(1);
+      expect(out.g).toBeGreaterThanOrEqual(0);
+      expect(out.g).toBeLessThanOrEqual(1);
+      expect(out.b).toBeGreaterThanOrEqual(0);
+      expect(out.b).toBeLessThanOrEqual(1);
+      expect(out.a).toBe(1);
+      // 固定明度（色域裁剪不会改变感知明度）
+      expect(srgbToOklch(out.r, out.g, out.b).l).toBeCloseTo(l, 2);
+    }
+    // 极端输入不产生 NaN
+    for (const [l, c, h] of [
+      [NaN, 0.1, 30],
+      [0.5, NaN, 30],
+      [0.5, 0.1, NaN],
+      [-1, 5, 400],
+      [2, 1, -90],
+    ] as const) {
+      const out = oklchToSafeSrgb(l, c, h);
+      expect(Number.isFinite(out.r) && Number.isFinite(out.g) && Number.isFinite(out.b)).toBe(true);
+      expect(isInSrgbGamut(out.r, out.g, out.b)).toBe(true);
+    }
+  });
+
+  it('oklchToSafeSrgb 超色域时通过收缩彩度而非粗暴 clamp 保色相', () => {
+    const out = oklchToSafeSrgb(0.85, 0.4, 265);
+    expect(isInSrgbGamut(out.r, out.g, out.b)).toBe(true);
+    const lch = srgbToOklch(out.r, out.g, out.b);
+    // 色相仍靠近目标蓝色系（265° 附近），彩度被收缩而非归零
+    expect(Math.abs(lch.h - 265)).toBeLessThan(8);
+    expect(lch.c).toBeGreaterThan(0);
+    expect(lch.c).toBeLessThan(0.4);
+  });
+});
+
+describe('palette: CURATED_GRADIENT_PALETTES', () => {
+  it('至少 24 套、每套 2–3 色、position 合法递增且 id 唯一', () => {
+    expect(CURATED_GRADIENT_PALETTES.length).toBeGreaterThanOrEqual(24);
+    const ids = new Set<string>();
+    for (const palette of CURATED_GRADIENT_PALETTES) {
+      expect(palette.id.length).toBeGreaterThan(0);
+      expect(ids.has(palette.id)).toBe(false);
+      ids.add(palette.id);
+      expect(palette.stops.length === 2 || palette.stops.length === 3).toBe(true);
+      expect(palette.stops[0].position).toBe(0);
+      expect(palette.stops[palette.stops.length - 1].position).toBe(1);
+      for (let i = 0; i < palette.stops.length; i++) {
+        const stop = palette.stops[i];
+        expect(stop.hex).toMatch(/^#[0-9A-Fa-f]{6}$/);
+        if (i > 0) expect(stop.position).toBeGreaterThan(palette.stops[i - 1].position);
+      }
+      // 转换为 GradientStopData 后合法
+      const stops = stopsFromHex(palette.stops);
+      expectValidStops(stops);
+    }
+  });
+
+  it('每套均通过首尾明度对比检验（OKLCH L 差 ≥ 0.35）', () => {
+    for (const palette of CURATED_GRADIENT_PALETTES) {
+      const stops = stopsFromHex(palette.stops);
+      const first = stops[0].color;
+      const last = stops[stops.length - 1].color;
+      const l0 = srgbToOklch(first.r, first.g, first.b).l;
+      const l1 = srgbToOklch(last.r, last.g, last.b).l;
+      expect(Math.abs(l1 - l0)).toBeGreaterThanOrEqual(0.35);
+    }
+  });
+});
+
+describe('palette: generateOklchGradientStops', () => {
+  it('连续生成 50 次均合法且明度层次明显', () => {
+    const rng = mulberry32(2026);
+    for (let i = 0; i < 50; i++) {
+      const stops = generateOklchGradientStops(rng);
+      expectValidStops(stops);
+      const first = stops[0].color;
+      const last = stops[stops.length - 1].color;
+      const l0 = srgbToOklch(first.r, first.g, first.b).l;
+      const l1 = srgbToOklch(last.r, last.g, last.b).l;
+      expect(l0).toBeGreaterThanOrEqual(0.2);
+      expect(l0).toBeLessThanOrEqual(0.42);
+      expect(l1).toBeGreaterThanOrEqual(0.74);
+      expect(l1).toBeLessThanOrEqual(0.95);
+      expect(l1 - l0).toBeGreaterThanOrEqual(0.34);
+      if (stops.length === 3) {
+        const mid = stops[1];
+        expect(mid.position).toBeGreaterThanOrEqual(0.45);
+        expect(mid.position).toBeLessThanOrEqual(0.55);
+        const lMid = srgbToOklch(mid.color.r, mid.color.g, mid.color.b).l;
+        expect(lMid).toBeGreaterThan(l0 + 0.08);
+        expect(lMid).toBeLessThan(l1 - 0.05);
+        // 中段保持明显彩度，避免脏灰
+        expect(srgbToOklch(mid.color.r, mid.color.g, mid.color.b).c).toBeGreaterThan(0.08);
+      }
+    }
+  });
+
+  it('相同 rng 种子可复现，输出同时覆盖 2 色与 3 色', () => {
+    const a = generateOklchGradientStops(mulberry32(77));
+    const b = generateOklchGradientStops(mulberry32(77));
+    expect(a).toEqual(b);
+
+    const rng = mulberry32(99);
+    const counts = new Set<number>();
+    for (let i = 0; i < 40; i++) {
+      counts.add(generateOklchGradientStops(rng).length);
+    }
+    expect(counts.has(2)).toBe(true);
+    expect(counts.has(3)).toBe(true);
+  });
+});
+
+describe('palette: generateHarmoniousGradientStops', () => {
+  it('默认 mixed 模式 50 次均合法且同时命中所选与算法两种来源', () => {
+    const rng = mulberry32(31415);
+    const sources = new Set<string>();
+    for (let i = 0; i < 50; i++) {
+      const result = generateHarmoniousGradientStops({ rng });
+      expectValidStops(result.stops);
+      expect(result.source === 'curated' || result.source === 'oklch').toBe(true);
+      expect(result.signature).toBe(gradientSignature(result.stops));
+      sources.add(result.source);
+    }
+    expect(sources.has('curated')).toBe(true);
+    expect(sources.has('oklch')).toBe(true);
+  });
+
+  it('prefer 指定来源时稳定返回对应来源', () => {
+    const rng = mulberry32(2718);
+    for (let i = 0; i < 10; i++) {
+      const curated = generateHarmoniousGradientStops({ prefer: 'curated', rng });
+      expect(curated.source).toBe('curated');
+      const oklch = generateHarmoniousGradientStops({ prefer: 'oklch', rng });
+      expect(oklch.source).toBe('oklch');
+    }
+  });
+
+  it('avoidSignature 防重复生效（curated / oklch / mixed）', () => {
+    for (const prefer of ['curated', 'oklch', 'mixed'] as const) {
+      const rng = mulberry32(4242);
+      let prev: string | undefined;
+      for (let i = 0; i < 30; i++) {
+        const result = generateHarmoniousGradientStops({ prefer, rng, avoidSignature: prev });
+        expectValidStops(result.stops);
+        if (prev !== undefined) {
+          expect(result.signature).not.toBe(prev);
+        }
+        prev = result.signature;
+      }
+    }
+  });
+
+  it('rng 恒定导致持续命中 avoidSignature 时最多重抽 5 次后兜底返回', () => {
+    const constantRng = () => 0.25;
+    const first = generateHarmoniousGradientStops({ prefer: 'curated', rng: constantRng });
+    const again = generateHarmoniousGradientStops({
+      prefer: 'curated',
+      rng: constantRng,
+      avoidSignature: first.signature,
+    });
+    expectValidStops(again.stops);
+    expect(again.signature).toBe(first.signature);
+  });
+});
+
+describe('i18n: 中英双语词典', () => {
+  function collectShape(value: unknown, prefix = ''): Record<string, string> {
+    const out: Record<string, string> = {};
+    if (typeof value === 'function') {
+      out[prefix] = 'function';
+    } else if (typeof value === 'string') {
+      out[prefix] = 'string';
+    } else if (value && typeof value === 'object') {
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        Object.assign(out, collectShape(v, prefix ? `${prefix}.${k}` : k));
+      }
+    }
+    return out;
+  }
+
+  it('常量与默认值', () => {
+    expect(DEFAULT_LOCALE).toBe('en');
+    expect(LOCALE_STORAGE_KEY.length).toBeGreaterThan(0);
+    expect(MESSAGES.en).toBe(getMessages('en'));
+    expect(MESSAGES.zh).toBe(getMessages('zh'));
+  });
+
+  it('en 与 zh 键结构完整一致', () => {
+    const enShape = collectShape(getMessages('en'));
+    const zhShape = collectShape(getMessages('zh'));
+    expect(Object.keys(zhShape).sort()).toEqual(Object.keys(enShape).sort());
+    for (const key of Object.keys(enShape)) {
+      expect(zhShape[key]).toBe(enShape[key]);
+    }
+    // 关键分组齐全
+    for (const key of [
+      'tabs.gradient',
+      'tabs.solid',
+      'output.vector',
+      'output.raster',
+      'algorithms.bayer8.name',
+      'algorithms.bayer4.name',
+      'algorithms.blueNoise.name',
+      'algorithms.random.name',
+      'algorithms.atkinson.name',
+      'spacing.label',
+      'spacing.range',
+      'spacing.exceedsLimit',
+      'spacing.useRaster',
+      'solid.colorPair',
+      'solid.reset',
+      'solid.opacity',
+      'solid.colorA',
+      'solid.colorB',
+      'gradient.randomGradient',
+      'gradient.fillRandomGradient',
+      'gradient.switchToSolid',
+      'gradient.switchToGradient',
+      'options.merge',
+      'options.hideOriginal',
+      'footer.refresh',
+      'footer.generateVector',
+      'footer.generateRaster',
+      'footer.batchGenerate',
+      'footer.generating',
+      'footer.editingExistingResult',
+      'footer.layersSelected',
+      'footer.previewDownsampled',
+      'plugin.layerPrefix',
+      'plugin.layerName',
+      'plugin.randomGradientApplied',
+      'plugin.exceedsCellLimit',
+    ]) {
+      expect(enShape[key]).toBeDefined();
+    }
+  });
+
+  it('文案格式符合规格', () => {
+    const en = getMessages('en');
+    const zh = getMessages('zh');
+    expect(en.tabs.gradient).toBe('Gradient');
+    expect(zh.tabs.gradient).toBe('渐变转仿色');
+    expect(en.tabs.solid).toBe('Solid');
+    expect(zh.tabs.solid).toBe('色块转仿色');
+    expect(en.output.vector).toBe('Vector');
+    expect(zh.output.vector).toBe('矢量');
+    expect(en.output.raster).toBe('Raster');
+    expect(zh.output.raster).toBe('像素图');
+    expect(en.algorithms.bayer8.name).toBe('Bayer 8×8 (Classic)');
+    expect(en.algorithms.atkinson.name).toBe('Atkinson (Retro High-Contrast)');
+    expect(en.spacing.label).toBe('Grid Size');
+    expect(en.spacing.range(1, 1000, '625', '50,000')).toBe(
+      'Range 1–1000 px · ~625 / 50,000 cells',
+    );
+    expect(zh.spacing.range(1, 1000, '625', '50,000')).toContain('625');
+    expect(en.spacing.useRaster).toBe('Use Raster');
+    expect(en.solid.colorPair).toBe('Color Pair');
+    expect(en.solid.reset).toBe('Reset');
+    expect(en.solid.opacity).toBe('Opacity');
+    expect(en.solid.colorA).toBe('Color A');
+    expect(en.solid.colorB).toBe('Color B');
+    expect(en.gradient.randomGradient).toBe('Random Gradient');
+    expect(zh.gradient.randomGradient).toBe('随机渐变');
+    expect(en.gradient.fillRandomGradient).toBe('Fill Random Gradient');
+    expect(zh.gradient.fillRandomGradient).toBe('填充随机渐变');
+    expect(en.gradient.switchToSolid).toBe('Switch to Solid');
+    expect(zh.gradient.switchToSolid).toBe('切换到色块');
+    expect(en.gradient.switchToGradient).toBe('Switch to Gradient');
+    expect(zh.gradient.switchToGradient).toBe('切换到渐变');
+    expect(en.options.merge).toBe('Merge adjacent same-color paths');
+    expect(zh.options.merge).toBe('合并相邻同色轮廓');
+    expect(en.options.hideOriginal).toBe('Hide original layer');
+    expect(zh.options.hideOriginal).toBe('隐藏原图层');
+    expect(en.footer.refresh).toBe('Refresh');
+    expect(en.footer.generateVector).toBe('Generate Vector');
+    expect(en.footer.generateRaster).toBe('Generate Raster');
+    expect(en.footer.batchGenerate(3)).toBe('Batch Generate (3)');
+    expect(en.footer.generating).toBe('Generating…');
+    expect(en.footer.editingExistingResult).toBe('Editing existing result');
+    expect(en.footer.layersSelected(2)).toBe('2 layers selected · previewing first');
+    expect(en.footer.previewDownsampled).toBe('Preview downsampled');
+    expect(getLayerPrefix('en')).toBe('Dither · ');
+    expect(getLayerPrefix('zh')).toBe('点阵仿色 · ');
+    expect(formatLayerName('en', 'Hero')).toBe('Dither · Hero');
+    expect(formatLayerName('zh', 'Hero')).toBe('点阵仿色 · Hero');
+    for (const locale of ['en', 'zh'] as const) {
+      const m = getMessages(locale);
+      expect(m.plugin.randomGradientApplied(1).length).toBeGreaterThan(0);
+      expect(m.plugin.exceedsCellLimit('Hero', 1, 50000, 5)).toContain('Hero');
+      expect(m.spacing.exceedsLimit('600', '50,000').length).toBeGreaterThan(0);
+      expect(m.plugin.noGradientFill('Hero')).toContain('Hero');
+    }
   });
 });

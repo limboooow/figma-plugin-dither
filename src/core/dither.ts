@@ -46,8 +46,8 @@ export function cellCount(span: number, step: number): number {
 }
 
 /**
- * 计算在 VECTOR_CELL_LIMIT 限制下允许的格距范围。
- * minStep 为满足格数 ≤ limit 的最小格距；maxStep 为 MAX_SPACING。
+ * 计算在 VECTOR_CELL_LIMIT 限制下允许的格距范围（纯整数格距）。
+ * minStep 为满足格数 ≤ limit 的最小正整数（>= MIN_SPACING）；maxStep 为 MAX_SPACING。
  */
 export function computeSpacingRange(
   width: number,
@@ -66,10 +66,11 @@ export function computeSpacingRange(
   }
   let minStep = MIN_SPACING;
   if (count(minStep) > limit) {
+    // 整数二分：low 始终超限，high 始终不超限，最终 high 即最小合法整数格距
     let low = MIN_SPACING;
     let high = maxStep;
-    for (let i = 0; i < 60; i++) {
-      const mid = (low + high) / 2;
+    while (high - low > 1) {
+      const mid = Math.floor((low + high) / 2);
       if (count(mid) > limit) low = mid;
       else high = mid;
     }

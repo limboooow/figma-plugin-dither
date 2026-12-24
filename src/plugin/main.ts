@@ -3,14 +3,27 @@ import type {
   RasterPayloadItem,
   UIToPluginMessage,
 } from '../shared/messages';
-import type { DitherConfig } from '../shared/types';
+import {
+  DEFAULT_LOCALE,
+  getMessages,
+  isLocale,
+  LOCALE_STORAGE_KEY,
+  resolveLocale,
+} from '../shared/i18n';
+import type { DitherConfig, Locale } from '../shared/types';
 import {
   generateRasterForTarget,
   generateVectorForTarget,
   isTargetCompatible,
 } from './generator';
-import { inspectSelection, type ResolvedTarget } from './selection';
-import { logError, logInfo } from './logger';
+import {
+  applyGradientToNode,
+  collectRandomGradientTargets,
+  inspectSelection,
+  normalizeGradientStops,
+  type ResolvedTarget,
+} from './selection';
+import { logError, logInfo, logWarn } from './logger';
 
 const INSPECT_DEBOUNCE_MS = 60;
 
@@ -32,6 +45,7 @@ let inspectSeq = 0;
 let generationBusy = false;
 let watchedPage: PageNode | null = null;
 let watchedNodeIds: Set<string> = new Set();
+let currentLocale: Locale = DEFAULT_LOCALE;
 
 function post(message: PluginToUIMessage): void {
   try {
@@ -42,14 +56,14 @@ function post(message: PluginToUIMessage): void {
   }
 }
 
-function describeError(error: unknown): string {
+function describeError(error: unknown, fallback: string): string {
   if (error instanceof Error && error.message) return error.message;
   if (typeof error === 'string' && error.length > 0) return error;
   if (error && typeof error === 'object' && 'message' in error) {
     const message = (error as { message?: unknown }).message;
     if (typeof message === 'string' && message.length > 0) return message;
   }
-  return '生成失败，请重试。';
+  return fallback;
 }
 
 /** 取消尚未执行的选区检查，并让先前发出的异步检查结果失效 */
@@ -157,9 +171,13 @@ function isConfigLike(config: unknown): config is DitherConfig {
   return !!config && typeof config === 'object';
 }
 
-async function handleGenerateVector(config: DitherConfig): Promise<void> {
+async function handleGenerateVector(
+  config: DitherConfig,
+  locale: Locale,
+): Promise<void> {
+  const messages = getMessages(locale);
   if (!isConfigLike(config)) {
-    post({ type: 'generate-error', message: '缺少生成配置，请重试。' });
+    post({ type: 'generate-error', message: messages.plugin.missingGradientData });
     return;
   }
   cancelPendingInspection();
@@ -186,12 +204,7 @@ async function handleGenerateVector(config: DitherConfig): Promise<void> {
         type: 'generate-done',
         createdCount: 0,
         skippedCount,
-        message:
-          resolved.length === 0
-            ? '请先选择带渐变或纯色填充的图层。'
-            : config.mode === 'gradient'
-              ? '所选图层没有可用的渐变填充。'
-              : '所选图层没有可用的纯色填充。',
+        message: messages.plugin.generated(0, skippedCount),
       });
       logInfo('generate:done', {
         createdCount: 0,
@@ -211,7 +224,7 @@ async function handleGenerateVector(config: DitherConfig): Promise<void> {
         total: compatible.length,
         name: target.info.name,
       });
-      const group = generateVectorForTarget(target, config);
+      const group = generateVectorForTarget(target, config, locale);
       if (group) {
         created.push(group);
       } else {
@@ -232,12 +245,7 @@ async function handleGenerateVector(config: DitherConfig): Promise<void> {
       }
     }
 
-    const message =
-      created.length === 0
-        ? '没有生成结果：所选图层的点阵可能全部透明，请调整参数后重试。'
-        : `已生成 ${created.length} 个矢量点阵图层${
-            skippedCount > 0 ? `，跳过 ${skippedCount} 个` : ''
-          }。`;
+    const message = messages.plugin.generated(created.length, skippedCount);
     post({
       type: 'generate-done',
       createdCount: created.length,
@@ -257,20 +265,25 @@ async function handleGenerateVector(config: DitherConfig): Promise<void> {
       outputFormat: config.outputFormat,
       currentTargetName,
     });
-    post({ type: 'generate-error', message: describeError(error) });
+    post({
+      type: 'generate-error',
+      message: describeError(error, messages.plugin.missingGradientData),
+    });
   }
 }
 
 async function handleGenerateRaster(
   config: DitherConfig,
   rasters: RasterPayloadItem[],
+  locale: Locale,
 ): Promise<void> {
+  const messages = getMessages(locale);
   if (!isConfigLike(config)) {
-    post({ type: 'generate-error', message: '缺少生成配置，请重试。' });
+    post({ type: 'generate-error', message: messages.plugin.missingGradientData });
     return;
   }
   if (!Array.isArray(rasters) || rasters.length === 0) {
-    post({ type: 'generate-error', message: '缺少像素图数据，请重试。' });
+    post({ type: 'generate-error', message: messages.plugin.missingGradientData });
     return;
   }
 
@@ -316,10 +329,7 @@ async function handleGenerateRaster(
         type: 'generate-done',
         createdCount: 0,
         skippedCount,
-        message:
-          resolved.length === 0
-            ? '请先选择带渐变或纯色填充的图层。'
-            : '没有匹配的像素图数据，请重新选择图层后再试。',
+        message: messages.plugin.generated(0, skippedCount),
       });
       logInfo('generate:done', {
         createdCount: 0,
@@ -339,7 +349,7 @@ async function handleGenerateRaster(
         total: matched.length,
         name: target.info.name,
       });
-      created.push(generateRasterForTarget(target, config, raster));
+      created.push(generateRasterForTarget(target, config, raster, locale));
     }
     currentTargetName = null;
 
@@ -353,9 +363,7 @@ async function handleGenerateRaster(
       });
     }
 
-    const message = `已生成 ${created.length} 个像素图仿色图层${
-      skippedCount > 0 ? `，跳过 ${skippedCount} 个` : ''
-    }。`;
+    const message = messages.plugin.generated(created.length, skippedCount);
     post({
       type: 'generate-done',
       createdCount: created.length,
@@ -375,13 +383,89 @@ async function handleGenerateRaster(
       outputFormat: config.outputFormat,
       currentTargetName,
     });
-    post({ type: 'generate-error', message: describeError(error) });
+    post({
+      type: 'generate-error',
+      message: describeError(error, messages.plugin.missingGradientData),
+    });
   }
 }
 
-async function runGeneration(task: () => Promise<void>): Promise<void> {
+/** 读取持久化语言并通知 UI；读取失败时安静降级为默认语言 */
+async function sendLocaleInit(): Promise<void> {
+  try {
+    const stored = await figma.clientStorage.getAsync(LOCALE_STORAGE_KEY);
+    if (isLocale(stored)) {
+      currentLocale = stored;
+    }
+  } catch (error) {
+    currentLocale = DEFAULT_LOCALE;
+    logWarn('locale:load-fallback', { fallback: DEFAULT_LOCALE });
+  }
+  post({ type: 'locale-init', locale: currentLocale });
+}
+
+async function handleSetLocale(locale: unknown): Promise<void> {
+  if (!isLocale(locale)) return;
+  currentLocale = locale;
+  try {
+    await figma.clientStorage.setAsync(LOCALE_STORAGE_KEY, locale);
+  } catch (error) {
+    logError('error', error, { context: 'locale:persist', locale });
+  }
+}
+
+/** 一键把随机渐变色标写入选区图层（已有渐变仅换色标，纯色/无填充写入对角线性渐变） */
+async function handleApplyRandomGradient(
+  stopsInput: unknown,
+  locale: Locale,
+): Promise<void> {
+  const messages = getMessages(locale);
+  const stops = normalizeGradientStops(stopsInput);
+  if (!stops) {
+    post({
+      type: 'generate-error',
+      message: messages.plugin.randomGradientInvalidStops,
+    });
+    return;
+  }
+
+  cancelPendingInspection();
+  const targets = await collectRandomGradientTargets();
+  if (targets.length === 0) {
+    post({
+      type: 'random-gradient-applied',
+      updatedCount: 0,
+      message: messages.plugin.randomGradientNoTarget,
+    });
+    return;
+  }
+
+  let updatedCount = 0;
+  for (const node of targets) {
+    if (applyGradientToNode(node, stops)) {
+      updatedCount++;
+    }
+  }
+
+  logInfo('random-gradient:apply', {
+    updatedCount,
+    stopCount: stops.length,
+  });
+  post({
+    type: 'random-gradient-applied',
+    updatedCount,
+    message: messages.plugin.randomGradientApplied(updatedCount),
+  });
+  await inspectAndSend();
+}
+
+async function runGeneration(
+  task: () => Promise<void>,
+  locale: Locale = currentLocale,
+): Promise<void> {
+  const messages = getMessages(locale);
   if (generationBusy) {
-    post({ type: 'generate-error', message: '正在生成中，请稍候再试。' });
+    post({ type: 'generate-error', message: messages.plugin.generationBusy });
     return;
   }
   generationBusy = true;
@@ -389,7 +473,10 @@ async function runGeneration(task: () => Promise<void>): Promise<void> {
     await task();
   } catch (error) {
     logError('error', error, { context: 'generate:run' });
-    post({ type: 'generate-error', message: describeError(error) });
+    post({
+      type: 'generate-error',
+      message: describeError(error, messages.plugin.missingGradientData),
+    });
   } finally {
     generationBusy = false;
   }
@@ -400,9 +487,16 @@ async function handleMessage(message: UIToPluginMessage): Promise<void> {
     if (!message || typeof message !== 'object') return;
     switch (message.type) {
       case 'ui-ready':
+        cancelPendingInspection();
+        await sendLocaleInit();
+        await inspectAndSend();
+        break;
       case 'refresh-selection':
         cancelPendingInspection();
         await inspectAndSend();
+        break;
+      case 'set-locale':
+        await handleSetLocale(message.locale);
         break;
       case 'resize-ui': {
         const width = Math.round(Number(message.width));
@@ -417,14 +511,30 @@ async function handleMessage(message: UIToPluginMessage): Promise<void> {
         }
         break;
       }
-      case 'generate-vector':
-        await runGeneration(() => handleGenerateVector(message.config));
-        break;
-      case 'generate-raster':
-        await runGeneration(() =>
-          handleGenerateRaster(message.config, message.rasters),
+      case 'generate-vector': {
+        const locale = resolveLocale(message.locale, currentLocale);
+        await runGeneration(
+          () => handleGenerateVector(message.config, locale),
+          locale,
         );
         break;
+      }
+      case 'generate-raster': {
+        const locale = resolveLocale(message.locale, currentLocale);
+        await runGeneration(
+          () => handleGenerateRaster(message.config, message.rasters, locale),
+          locale,
+        );
+        break;
+      }
+      case 'apply-random-gradient': {
+        const locale = resolveLocale(message.locale, currentLocale);
+        await runGeneration(
+          () => handleApplyRandomGradient(message.stops, locale),
+          locale,
+        );
+        break;
+      }
       default:
         break;
     }
@@ -434,7 +544,13 @@ async function handleMessage(message: UIToPluginMessage): Promise<void> {
       messageType:
         message && typeof message === 'object' ? String(message.type) : typeof message,
     });
-    post({ type: 'generate-error', message: describeError(error) });
+    post({
+      type: 'generate-error',
+      message: describeError(
+        error,
+        getMessages(currentLocale).plugin.missingGradientData,
+      ),
+    });
   }
 }
 
@@ -442,7 +558,7 @@ figma.showUI(__html__, {
   width: 320,
   height: 640,
   themeColors: true,
-  title: '点阵仿色',
+  title: 'Dither Vector',
 });
 
 figma.ui.onmessage = (message: UIToPluginMessage) => {
@@ -468,7 +584,7 @@ figma.on('close', () => {
 });
 
 logInfo('plugin:init', {
-  plugin: '点阵仿色',
+  plugin: 'Dither Vector',
   editorType: figma.editorType,
   apiVersion: figma.apiVersion,
   ui: { width: 320, height: 640 },

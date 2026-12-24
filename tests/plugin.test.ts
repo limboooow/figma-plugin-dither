@@ -2,8 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { traceMergedPathsByColor, extractUnmergedRects } from '../src/core/contour';
 import { generateDitherGrid } from '../src/core/dither';
 import { DEFAULT_CONFIG, PLUGIN_DATA_KEY } from '../src/shared/constants';
+import { LOCALE_STORAGE_KEY } from '../src/shared/i18n';
 import type { SavedPluginMetadata } from '../src/shared/messages';
-import type { DitherConfig, GradientData, SolidData } from '../src/shared/types';
+import type {
+  DitherConfig,
+  GradientData,
+  GradientStopData,
+  SolidData,
+} from '../src/shared/types';
 import {
   generateRasterForTarget,
   generateVectorForTarget,
@@ -253,6 +259,12 @@ interface MockFigma {
     resize(width: number, height: number): void;
   };
   uiMessages: any[];
+  showUIOptions: any[];
+  storageData: Map<string, unknown>;
+  clientStorage: {
+    getAsync(key: string): Promise<unknown>;
+    setAsync(key: string, value: unknown): Promise<void>;
+  };
   showUI(html: string, options?: unknown): void;
   on(type: string, callback: (...args: any[]) => void): void;
   off(type: string, callback: (...args: any[]) => void): void;
@@ -272,6 +284,8 @@ function installMock(): MockFigma {
   const page = makeNode('page', 'PAGE');
   const images: Array<{ hash: string; bytes: Uint8Array }> = [];
   const uiMessages: any[] = [];
+  const showUIOptions: any[] = [];
+  const storageData = new Map<string, unknown>();
   const figmaListeners = new Map<string, Set<(...args: any[]) => void>>();
   const figmaMock: MockFigma = {
     currentPage: page,
@@ -286,7 +300,19 @@ function installMock(): MockFigma {
       resize() {},
     },
     uiMessages,
-    showUI() {},
+    showUIOptions,
+    storageData,
+    clientStorage: {
+      async getAsync(key: string) {
+        return storageData.get(key);
+      },
+      async setAsync(key: string, value: unknown) {
+        storageData.set(key, value);
+      },
+    },
+    showUI(_html, options) {
+      showUIOptions.push(options);
+    },
     on(type, callback) {
       let bucket = figmaListeners.get(type);
       if (!bucket) {
@@ -473,6 +499,26 @@ describe('plugin selection', () => {
     expect(parseSavedMetadata(result as never)?.sourceId).toBe(source.id);
   });
 
+  it('旧 pluginData 中的小数格距回填时归一化为整数', async () => {
+    const source = makeNode(nextId(), 'RECTANGLE');
+    source.name = '源';
+    source.width = 12;
+    source.height = 12;
+    source.fills = [linearGradient(0.5)];
+    const result = makeNode(nextId(), 'GROUP');
+    const legacy = config({ size: 3.7 });
+    result.setPluginData(
+      PLUGIN_DATA_KEY,
+      JSON.stringify({ version: 1, sourceId: source.id, config: legacy }),
+    );
+    mock.currentPage.selection = [result];
+
+    const { summary } = await inspectSelection();
+    expect(summary.items[0].savedConfig?.size).toBe(4);
+    expect(summary.restoredFromResult?.config.size).toBe(4);
+    expect(parseSavedMetadata(result as never)?.config.size).toBe(4);
+  });
+
   it('同时选中原图层与结果组时按 sourceNode.id 去重', async () => {
     const source = makeNode(nextId(), 'RECTANGLE');
     source.width = 10;
@@ -594,8 +640,8 @@ describe('plugin generator', () => {
     expect(names).toEqual([before.id, source.id, group.id, after.id]);
     expect(source.visible).toBe(false);
 
-    // 群组属性
-    expect(group.name).toBe('点阵仿色 · 源');
+    // 群组属性（默认语言 en）
+    expect(group.name).toBe('Dither · 源');
     expect(group.opacity).toBeCloseTo(0.5, 10);
     const meta = metadataOf(group)!;
     expect(meta).toEqual({ version: 1, sourceId: source.id, config: cfg });
@@ -700,8 +746,11 @@ describe('plugin generator', () => {
     mock.currentPage.selection = [source];
     const { resolved } = await inspectSelection();
     expect(() =>
-      generateVectorForTarget(resolved[0], config({ mode: 'solid', size: 1 })),
+      generateVectorForTarget(resolved[0], config({ mode: 'solid', size: 1 }), 'zh'),
     ).toThrow(/像素图模式/);
+    expect(() =>
+      generateVectorForTarget(resolved[0], config({ mode: 'solid', size: 1 }), 'en'),
+    ).toThrow(/Raster mode/);
   });
 
   it('全透明结果返回 null 且不改动原图层', async () => {
@@ -759,7 +808,7 @@ describe('plugin generator', () => {
       pixelHeight: 8,
     }) as unknown as FakeNode;
 
-    expect(clone.name).toBe('点阵仿色 · 渐变源');
+    expect(clone.name).toBe('Dither · 渐变源');
     expect(clone.type).toBe('RECTANGLE');
     expect(clone.visible).toBe(true);
     expect(clone.opacity).toBe(0.8);
@@ -771,6 +820,72 @@ describe('plugin generator', () => {
     expect(source.visible).toBe(false);
     expect(previous.removed).toBe(true);
     expect(mock.currentPage.children!.map(n => n.id)).toEqual([source.id, clone.id]);
+  });
+
+  it('英文与中文模式下生成图层名前缀分别为 Dither · 与 点阵仿色 ·', async () => {
+    const makeSource = (name: string) => {
+      const node = makeNode(nextId(), 'RECTANGLE');
+      node.name = name;
+      node.width = 4;
+      node.height = 4;
+      node.fills = [solidPaint(0.5, 0.5, 0.5)];
+      mock.currentPage.appendChild(node);
+      return node;
+    };
+    const bytes = new Uint8Array([1, 2, 3, 4]);
+    const makeTarget = async (name: string) => {
+      const source = makeSource(name);
+      mock.currentPage.selection = [source];
+      const { resolved } = await inspectSelection();
+      return { source, target: resolved[0] };
+    };
+
+    const en = await makeTarget('En');
+    const enGroup = generateVectorForTarget(
+      en.target,
+      config({ mode: 'solid', size: 2 }),
+      'en',
+    ) as unknown as FakeNode;
+    expect(enGroup.name).toBe('Dither · En');
+
+    const zh = await makeTarget('Zh');
+    const zhGroup = generateVectorForTarget(
+      zh.target,
+      config({ mode: 'solid', size: 2 }),
+      'zh',
+    ) as unknown as FakeNode;
+    expect(zhGroup.name).toBe('点阵仿色 · Zh');
+
+    const enRaster = await makeTarget('EnRaster');
+    const enRasterNode = generateRasterForTarget(
+      enRaster.target,
+      config({ mode: 'solid', size: 2 }),
+      { sourceId: enRaster.source.id, bytes, pixelWidth: 4, pixelHeight: 4 },
+      'en',
+    ) as unknown as FakeNode;
+    expect(enRasterNode.name).toBe('Dither · EnRaster');
+
+    const zhRaster = await makeTarget('ZhRaster');
+    const zhRasterNode = generateRasterForTarget(
+      zhRaster.target,
+      config({ mode: 'solid', size: 2 }),
+      { sourceId: zhRaster.source.id, bytes, pixelWidth: 4, pixelHeight: 4 },
+      'zh',
+    ) as unknown as FakeNode;
+    expect(zhRasterNode.name).toBe('点阵仿色 · ZhRaster');
+  });
+
+  it('生成时小数格距会先归一化为整数格距并写入元数据', async () => {
+    const source = makeSolidSource(8, 8);
+    mock.currentPage.selection = [source];
+    const { resolved } = await inspectSelection();
+    const group = generateVectorForTarget(
+      resolved[0],
+      config({ mode: 'solid', size: 3.7 }),
+      'en',
+    ) as unknown as FakeNode;
+    expect(group).not.toBeNull();
+    expect(metadataOf(group)?.config.size).toBe(4);
   });
 });
 
@@ -947,5 +1062,277 @@ describe('plugin main nodechange watcher', () => {
     await vi.advanceTimersByTimeAsync(120);
     expect(uiMessagesOfType('selection-change')).toHaveLength(0);
     expect(logPayloads('selection:nodechange')).toHaveLength(1);
+  });
+});
+
+describe('plugin main locale & random gradient', () => {
+  const STOPS: GradientStopData[] = [
+    { position: 0, color: { r: 1, g: 0.2, b: 0.4, a: 1 } },
+    { position: 1, color: { r: 0.1, g: 0.2, b: 1, a: 1 } },
+  ];
+
+  const DIAGONAL_TRANSFORM: [[number, number, number], [number, number, number]] = [
+    [0.5, 0.5, 0],
+    [-0.5, 0.5, 0.5],
+  ];
+
+  beforeEach(() => {
+    mock = installMock();
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.resetModules();
+  });
+
+  async function flushAsync(): Promise<void> {
+    await new Promise(resolve => setTimeout(resolve, 0));
+  }
+
+  async function loadMain(): Promise<void> {
+    vi.resetModules();
+    await import('../src/plugin/main');
+  }
+
+  function uiMessagesOfType(type: string): any[] {
+    return mock.uiMessages.filter(message => message && message.type === type);
+  }
+
+  it('showUI 使用英文名 Dither Vector', async () => {
+    await loadMain();
+    expect(mock.showUIOptions[0]).toMatchObject({
+      width: 320,
+      height: 640,
+      title: 'Dither Vector',
+    });
+  });
+
+  it('ui-ready 读取持久化语言并发送 locale-init，set-locale 写回 clientStorage', async () => {
+    mock.storageData.set(LOCALE_STORAGE_KEY, 'zh');
+    await loadMain();
+
+    mock.ui.onmessage!({ type: 'ui-ready' });
+    await flushAsync();
+    expect(uiMessagesOfType('locale-init')).toEqual([
+      { type: 'locale-init', locale: 'zh' },
+    ]);
+
+    mock.uiMessages.length = 0;
+    mock.ui.onmessage!({ type: 'set-locale', locale: 'en' });
+    await flushAsync();
+    expect(mock.storageData.get(LOCALE_STORAGE_KEY)).toBe('en');
+
+    // 未显式传 locale 的生成消息沿用当前语言
+    const source = makeNode(nextId(), 'RECTANGLE');
+    source.name = 'Box';
+    source.width = 4;
+    source.height = 4;
+    source.fills = [solidPaint(0.5, 0.5, 0.5)];
+    mock.currentPage.appendChild(source);
+    mock.currentPage.selection = [source];
+    mock.ui.onmessage!({
+      type: 'generate-vector',
+      config: config({ mode: 'solid', size: 2 }),
+    });
+    await flushAsync();
+    expect(uiMessagesOfType('generate-done')[0].message).toBe(
+      'Generated 1 result.',
+    );
+  });
+
+  it('clientStorage 读取失败时安静降级为默认英文', async () => {
+    mock.clientStorage.getAsync = vi.fn().mockRejectedValue(new Error('storage down'));
+    await loadMain();
+    mock.ui.onmessage!({ type: 'ui-ready' });
+    await flushAsync();
+    expect(uiMessagesOfType('locale-init')).toEqual([
+      { type: 'locale-init', locale: 'en' },
+    ]);
+    expect(uiMessagesOfType('generate-error')).toHaveLength(0);
+  });
+
+  it('apply-random-gradient 保留已有渐变的类型/transform 等属性，仅替换色标', async () => {
+    await loadMain();
+    const node = makeNode(nextId(), 'RECTANGLE');
+    node.width = 10;
+    node.height = 10;
+    const existing: GradientPaint = {
+      type: 'GRADIENT_RADIAL',
+      gradientTransform: [
+        [0.25, 0.5, 0.1],
+        [-0.5, 0.25, 0.6],
+      ],
+      gradientStops: [
+        { position: 0, color: { r: 0, g: 0, b: 0, a: 1 } },
+        { position: 1, color: { r: 1, g: 1, b: 1, a: 1 } },
+      ],
+      opacity: 0.65,
+      blendMode: 'MULTIPLY',
+      visible: true,
+    };
+    const topSolid = solidPaint(0, 1, 0);
+    node.fills = [existing, topSolid];
+    mock.currentPage.appendChild(node);
+    mock.currentPage.selection = [node];
+
+    mock.ui.onmessage!({
+      type: 'apply-random-gradient',
+      stops: STOPS,
+      locale: 'en',
+    });
+    await flushAsync();
+
+    const fills = node.fills as Paint[];
+    expect(fills).toHaveLength(2);
+    const updated = fills[0] as GradientPaint;
+    expect(updated.type).toBe('GRADIENT_RADIAL');
+    expect(updated.gradientTransform).toEqual(existing.gradientTransform);
+    expect(updated.opacity).toBe(0.65);
+    expect(updated.blendMode).toBe('MULTIPLY');
+    expect(updated.visible).toBe(true);
+    expect(updated.gradientStops).toEqual(STOPS);
+    expect(fills[1]).toEqual(topSolid);
+    expect(uiMessagesOfType('random-gradient-applied')).toEqual([
+      {
+        type: 'random-gradient-applied',
+        updatedCount: 1,
+        message: 'Applied a random gradient to 1 layer.',
+      },
+    ]);
+  });
+
+  it('纯色、空填充与 mixed 填充节点自动写入对角 GRADIENT_LINEAR', async () => {
+    await loadMain();
+    const solidNode = makeNode(nextId(), 'RECTANGLE');
+    solidNode.fills = [solidPaint(0.2, 0.4, 0.6)];
+    const emptyNode = makeNode(nextId(), 'FRAME');
+    emptyNode.fills = [];
+    const mixedNode = makeNode(nextId(), 'TEXT');
+    mixedNode.fills = mock.mixed;
+    mock.currentPage.appendChild(solidNode);
+    mock.currentPage.appendChild(emptyNode);
+    mock.currentPage.appendChild(mixedNode);
+    mock.currentPage.selection = [solidNode, emptyNode, mixedNode];
+
+    mock.ui.onmessage!({
+      type: 'apply-random-gradient',
+      stops: STOPS,
+      locale: 'zh',
+    });
+    await flushAsync();
+
+    const expected = [
+      {
+        type: 'GRADIENT_LINEAR',
+        gradientTransform: DIAGONAL_TRANSFORM,
+        gradientStops: STOPS,
+        opacity: 1,
+      },
+    ];
+    expect(solidNode.fills).toEqual(expected);
+    expect(emptyNode.fills).toEqual(expected);
+    expect(mixedNode.fills).toEqual(expected);
+    expect(uiMessagesOfType('random-gradient-applied')).toEqual([
+      {
+        type: 'random-gradient-applied',
+        updatedCount: 3,
+        message: '已将随机渐变应用到 3 个图层。',
+      },
+    ]);
+  });
+
+  it('选中结果组时解析出原图层并与其去重后应用渐变', async () => {
+    await loadMain();
+    const source = makeNode(nextId(), 'RECTANGLE');
+    source.width = 20;
+    source.height = 20;
+    source.fills = [];
+    const result = makeNode(nextId(), 'GROUP');
+    result.setPluginData(
+      PLUGIN_DATA_KEY,
+      JSON.stringify({
+        version: 1,
+        sourceId: source.id,
+        config: config({ size: 3.7 }),
+      }),
+    );
+    mock.currentPage.appendChild(source);
+    mock.currentPage.appendChild(result);
+    mock.currentPage.selection = [result, source];
+
+    mock.ui.onmessage!({
+      type: 'apply-random-gradient',
+      stops: STOPS,
+      locale: 'en',
+    });
+    await flushAsync();
+
+    expect(source.fills).toEqual([
+      {
+        type: 'GRADIENT_LINEAR',
+        gradientTransform: DIAGONAL_TRANSFORM,
+        gradientStops: STOPS,
+        opacity: 1,
+      },
+    ]);
+    expect(result.fills).toEqual([]);
+    expect(uiMessagesOfType('random-gradient-applied')[0].updatedCount).toBe(1);
+  });
+
+  it('色标无效时发送 generate-error，无目标时返回 updatedCount 0', async () => {
+    await loadMain();
+    mock.ui.onmessage!({
+      type: 'apply-random-gradient',
+      stops: [{ position: 0, color: { r: 0, g: 0, b: 0, a: 1 } }],
+      locale: 'zh',
+    });
+    await flushAsync();
+    expect(uiMessagesOfType('generate-error')[0].message).toBe(
+      '随机渐变色标数据无效。',
+    );
+    expect(uiMessagesOfType('random-gradient-applied')).toHaveLength(0);
+
+    mock.uiMessages.length = 0;
+    mock.currentPage.selection = [];
+    mock.ui.onmessage!({
+      type: 'apply-random-gradient',
+      stops: STOPS,
+      locale: 'en',
+    });
+    await flushAsync();
+    expect(uiMessagesOfType('random-gradient-applied')).toEqual([
+      {
+        type: 'random-gradient-applied',
+        updatedCount: 0,
+        message:
+          'Select a layer with a gradient fill to apply a random gradient.',
+      },
+    ]);
+  });
+
+  it('generate-done 与图层名使用消息 locale', async () => {
+    await loadMain();
+    const source = makeNode(nextId(), 'RECTANGLE');
+    source.name = 'Box';
+    source.width = 4;
+    source.height = 4;
+    source.fills = [solidPaint(0.5, 0.5, 0.5)];
+    mock.currentPage.appendChild(source);
+    mock.currentPage.selection = [source];
+
+    mock.ui.onmessage!({
+      type: 'generate-vector',
+      config: config({ mode: 'solid', size: 2 }),
+      locale: 'zh',
+    });
+    await flushAsync();
+
+    expect(uiMessagesOfType('generate-done')[0].message).toBe(
+      '已生成 1 个结果。',
+    );
+    const group = mock.currentPage.children!.find(node => node.type === 'GROUP');
+    expect(group?.name).toBe('点阵仿色 · Box');
   });
 });

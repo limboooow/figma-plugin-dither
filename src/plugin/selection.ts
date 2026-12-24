@@ -1,9 +1,10 @@
-import { PLUGIN_DATA_KEY } from '../shared/constants';
+import { normalizeSpacing, PLUGIN_DATA_KEY } from '../shared/constants';
 import type { SavedPluginMetadata, SelectionSummary } from '../shared/messages';
 import type {
   DitherConfig,
   GradientData,
   GradientKind,
+  GradientStopData,
   SolidData,
   SourceNodeInfo,
 } from '../shared/types';
@@ -99,7 +100,8 @@ export function parseSavedMetadata(node: BaseNode): SavedPluginMetadata | null {
     return {
       version: 1,
       sourceId: data.sourceId,
-      config: data.config,
+      // 旧版本结果中的小数格距归一化为正整数格距
+      config: { ...data.config, size: normalizeSpacing(data.config.size) },
     };
   } catch (error) {
     logError('error', error, {
@@ -362,4 +364,183 @@ export async function inspectSelection(): Promise<{
   });
 
   return { summary, resolved };
+}
+
+interface FillsWritableNode {
+  fills?: ReadonlyArray<Paint> | PluginAPI['mixed'];
+}
+
+function clampUnit(value: number): number {
+  return Math.min(1, Math.max(0, value));
+}
+
+function supportsFillTarget(node: SceneNode): boolean {
+  if (!node || node.removed) return false;
+  if (!SOURCE_NODE_TYPES.has(node.type)) return false;
+  try {
+    return 'fills' in node;
+  } catch (error) {
+    logError('error', error, {
+      context: 'selection:supports-fill-target',
+      nodeId: node.id,
+      nodeType: node.type,
+    });
+    return false;
+  }
+}
+
+/** 校验并规范化随机渐变色标：至少 2 个有效色标才返回，否则返回 null */
+export function normalizeGradientStops(input: unknown): GradientStopData[] | null {
+  if (!Array.isArray(input)) return null;
+  const stops: GradientStopData[] = [];
+  for (const item of input) {
+    if (!item || typeof item !== 'object') continue;
+    const source = item as { position?: unknown; color?: unknown };
+    const position = source.position;
+    if (typeof position !== 'number' || !Number.isFinite(position)) continue;
+    if (!source.color || typeof source.color !== 'object') continue;
+    const color = source.color as { r?: unknown; g?: unknown; b?: unknown; a?: unknown };
+    const alpha = color.a === undefined ? 1 : color.a;
+    if (
+      typeof color.r !== 'number' ||
+      !Number.isFinite(color.r) ||
+      typeof color.g !== 'number' ||
+      !Number.isFinite(color.g) ||
+      typeof color.b !== 'number' ||
+      !Number.isFinite(color.b) ||
+      typeof alpha !== 'number' ||
+      !Number.isFinite(alpha)
+    ) {
+      continue;
+    }
+    stops.push({
+      position: clampUnit(position),
+      color: {
+        r: clampUnit(color.r),
+        g: clampUnit(color.g),
+        b: clampUnit(color.b),
+        a: clampUnit(alpha),
+      },
+    });
+  }
+  return stops.length >= 2 ? stops : null;
+}
+
+/**
+ * 将传入色标写入图层：
+ * - 已有可见渐变填充：保留原渐变类型/transform/opacity/blendMode/visible，仅替换 gradientStops；
+ * - 否则（纯色、无填充或 fills 为 mixed）：写入覆盖左上到右下的对角线性渐变。
+ */
+export function applyGradientToNode(
+  node: SceneNode,
+  stops: GradientStopData[],
+): boolean {
+  const shape = node as unknown as FillsWritableNode;
+  try {
+    if (!('fills' in shape)) return false;
+  } catch (error) {
+    logError('error', error, {
+      context: 'random-gradient:check-fills',
+      nodeId: node.id,
+      nodeType: node.type,
+    });
+    return false;
+  }
+
+  let fills: Paint[];
+  try {
+    const current = shape.fills;
+    fills = Array.isArray(current) ? [...current] : [];
+  } catch (error) {
+    logError('error', error, {
+      context: 'random-gradient:read-fills',
+      nodeId: node.id,
+      nodeType: node.type,
+    });
+    return false;
+  }
+
+  let gradientIndex = -1;
+  for (let i = fills.length - 1; i >= 0; i--) {
+    const paint = fills[i];
+    if (!paint || paint.visible === false) continue;
+    if (isGradientPaint(paint)) {
+      gradientIndex = i;
+      break;
+    }
+  }
+
+  const gradientStops = stops.map(stop => ({
+    position: stop.position,
+    color: { ...stop.color },
+  }));
+
+  try {
+    if (gradientIndex >= 0) {
+      const existing = fills[gradientIndex] as GradientPaint;
+      fills[gradientIndex] = {
+        ...existing,
+        gradientStops,
+      };
+      shape.fills = fills;
+    } else {
+      const gradient: GradientPaint = {
+        type: 'GRADIENT_LINEAR',
+        gradientTransform: [
+          [0.5, 0.5, 0],
+          [-0.5, 0.5, 0.5],
+        ],
+        gradientStops,
+        opacity: 1,
+      };
+      shape.fills = [gradient];
+    }
+  } catch (error) {
+    logError('error', error, {
+      context: 'random-gradient:write-fills',
+      nodeId: node.id,
+      nodeType: node.type,
+    });
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * 收集当前选区中可写入随机渐变的目标节点：
+ * 1. 普通受支持形状/Frame/Text（即使当前无 fill 或只有纯色 fill）；
+ * 2. 已有结果组通过元数据找回原图层；按 node.id 去重。
+ */
+export async function collectRandomGradientTargets(): Promise<SceneNode[]> {
+  const selection = figma.currentPage.selection;
+  const seen = new Set<string>();
+  const targets: SceneNode[] = [];
+
+  for (const node of selection) {
+    if (!node || node.removed) continue;
+    let target: SceneNode | null = null;
+    const metadata = parseSavedMetadata(node);
+    if (metadata) {
+      const original = await lookupOriginal(metadata.sourceId);
+      if (original && supportsFillTarget(original)) {
+        target = original;
+      }
+    }
+    if (!target && supportsFillTarget(node)) {
+      target = node;
+    }
+    if (!target) continue;
+    if (seen.has(target.id)) continue;
+    seen.add(target.id);
+    targets.push(target);
+  }
+
+  logInfo('selection:random-gradient-targets', {
+    totalSelected: selection.length,
+    targetCount: targets.length,
+    targetIds: targets.map(target => target.id),
+  });
+
+  return targets;
 }

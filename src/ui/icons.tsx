@@ -141,6 +141,19 @@ export function LayersIcon({ size, className }: IconProps) {
   );
 }
 
+/** 随机渐变用的交叉洗牌箭头图标（单色描边） */
+export function ShuffleIcon({ size, className }: IconProps) {
+  return (
+    <IconBase size={size} className={className}>
+      <path d="M16 3h5v5" />
+      <path d="M4 20 21 3" />
+      <path d="M21 16v5h-5" />
+      <path d="m15 15 6 6" />
+      <path d="M4 4l5 5" />
+    </IconBase>
+  );
+}
+
 /** 空状态用的仿色格子图标 */
 export function DitherIcon({ size, className }: IconProps) {
   return (
