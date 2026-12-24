@@ -1,0 +1,30 @@
+{
+  "name": "figma-plugin-dither",
+  "version": "0.1.0",
+  "private": true,
+  "description": "点阵仿色（Dither Vector）— 将 Figma 渐变与纯色图层转换为可编辑的矢量或高清像素仿色图案",
+  "scripts": {
+    "dev:ui": "vite build --config vite.config.ui.ts --watch",
+    "dev:plugin": "vite build --config vite.config.plugin.ts --watch",
+    "build:ui": "vite build --config vite.config.ui.ts",
+    "build:plugin": "vite build --config vite.config.plugin.ts",
+    "build": "pnpm run build:plugin && pnpm run build:ui",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@figma/plugin-typings": "^1.109.0",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0",
+    "vite-plugin-singlefile": "^2.2.0",
+    "vitest": "^3.0.8"
+  }
+}
